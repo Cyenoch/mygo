@@ -362,6 +362,7 @@ func (ed *editor) resetForBuffer() {
 	ed.nextID++
 	ed.selUndo, ed.selRedo = nil, nil
 	ed.folds, ed.autoclosed, ed.marked, ed.diags = nil, nil, nil, nil
+	ed.markedActive = false
 	ed.view.inlays, ed.suggestion = nil, ""
 	ed.complete.close()
 	ed.hover.close()

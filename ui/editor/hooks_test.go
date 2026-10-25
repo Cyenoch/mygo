@@ -33,6 +33,31 @@ func TestOnInputComposingGuard(t *testing.T) {
 	}
 }
 
+func TestComposingEndsWhenBufferChanges(t *testing.T) {
+	ct := newEditorTest(t, "", "|")
+	var submitted string
+	ct.st.OnInput = func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEnter && ev.Mods == 0 {
+			if !ct.st.Composing() {
+				submitted = ct.st.Buffer.String()
+			}
+			return true
+		}
+		return false
+	}
+	ct.tt.Frame()
+	ct.tt.Compose("preedit", 7)
+	ct.st.Buffer = NewBuffer("new draft")
+	if ct.st.Composing() {
+		t.Fatal("composition from the old buffer survived replacement")
+	}
+	ct.tt.Frame()
+	ct.tt.Key(0, ui.KeyEnter)
+	if submitted != "new draft" {
+		t.Fatalf("new buffer did not submit: %q", submitted)
+	}
+}
+
 func TestContentHeightTracksWrappingAndEdits(t *testing.T) {
 	text := strings.Repeat("wrapped text ", 20)
 	ct := newEditorTest(t, "", text)
