@@ -420,6 +420,20 @@ func (st *State) SetSuggestion(offset int, text string) {
 	st.ed.setSuggestion(offset, text)
 }
 
+// Composing reports whether an input method owns marked text in this editor.
+// OnInput handlers use it to leave confirmation keys to the input method.
+func (st *State) Composing() bool {
+	st.ensure()
+	return st.ed.markedActive
+}
+
+// ContentHeight reports the content height in DIPs from the latest layout.
+// It follows the editor's wrapping and folding, without outer wrapper padding.
+func (st *State) ContentHeight() float32 {
+	st.ensure()
+	return float32(st.ed.view.heights.total())
+}
+
 // Focused reports whether the editor had the keyboard focus in the last
 // frame.
 func (st *State) Focused() bool { return st.ed.focused }

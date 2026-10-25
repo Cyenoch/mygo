@@ -8,6 +8,56 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestOnInputComposingGuard(t *testing.T) {
+	ct := newEditorTest(t, "", "|")
+	sends := 0
+	ct.st.OnInput = func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEnter && ev.Mods == 0 {
+			if !ct.st.Composing() {
+				sends++
+			}
+			return true
+		}
+		return false
+	}
+	ct.tt.Frame()
+	ct.tt.Compose("preedit", 7)
+	ct.tt.Key(0, ui.KeyEnter)
+	if !ct.st.Composing() || sends != 0 {
+		t.Fatalf("composition confirmation submitted: composing=%v sends=%d", ct.st.Composing(), sends)
+	}
+	ct.tt.Type("committed")
+	ct.tt.Key(0, ui.KeyEnter)
+	if ct.st.Composing() || sends != 1 {
+		t.Fatalf("committed text did not submit: composing=%v sends=%d", ct.st.Composing(), sends)
+	}
+}
+
+func TestContentHeightTracksWrappingAndEdits(t *testing.T) {
+	text := strings.Repeat("wrapped text ", 20)
+	ct := newEditorTest(t, "", text)
+	ct.st.SoftWrap = true
+	ct.tt.Frame()
+	wide := ct.st.ContentHeight()
+	ct.tt.SetSize(180, 400)
+	ct.tt.Frame()
+	narrow := ct.st.ContentHeight()
+	if wide <= 0 || narrow <= wide {
+		t.Fatalf("wrapping height did not grow: wide=%v narrow=%v", wide, narrow)
+	}
+	ct.st.Select(0, ct.st.Buffer.Len())
+	ct.st.Insert("short")
+	ct.tt.Frame()
+	if short := ct.st.ContentHeight(); short >= wide {
+		t.Fatalf("edited content did not shrink: short=%v wide=%v", short, wide)
+	}
+	ct.st.Run(Undo)
+	ct.tt.Frame()
+	if restored := ct.st.ContentHeight(); restored <= wide || ct.st.Buffer.String() != text {
+		t.Fatalf("undo did not restore wrapped content: height=%v text=%q", restored, ct.st.Buffer.String())
+	}
+}
+
 // OnInput sees keys and typed text before the editor: what it takes the
 // editor leaves, the rest goes on as without it.
 func TestOnInputTakesKeys(t *testing.T) {
