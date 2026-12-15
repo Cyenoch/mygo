@@ -103,18 +103,23 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 		js.Global().Call("addEventListener", "popstate", h.popstate)
 	}
 	r.current()
+	for _, en := range r.entries {
+		if loc, _, ok := r.resolve(en.loc); ok {
+			en.loc = loc
+		}
+	}
 	state := historyState()
+	// After a reload, the browser's entry has its number: anchor the
+	// router's opening entry there before BeforeNavigate may redirect.
+	n, _ := entryNumber(state)
+	h.at, h.last, h.going = n, n, false
+	r.base = max(0, n-r.at)
 	if loc := r.firstLocation(js.Global().Get("location"), state); loc != "" {
 		h.popping = true
 		// BeforeNavigate may write the app's signals, as in a handler.
 		reactive.Handle(func() { r.Replace(loc) })
 		h.popping = false
 	}
-	// After a reload, the browser's entry has its number: the entries
-	// before and after it come back as the router's (popped).
-	n, _ := entryNumber(state)
-	h.at, h.last, h.going = n, n, false
-	r.base = max(0, n-r.at)
 	h.sync()
 }
 
@@ -167,10 +172,11 @@ func (h *tabHistory) goTo(n int) bool {
 		return true
 	}
 	history := js.Global().Get("history")
-	if h.at-n >= history.Get("length").Int() {
+	if n < h.at && h.last-n >= history.Get("length").Int() {
 		// Browsers keep fewer entries than a router (50, in Chrome), and
 		// go nowhere past their first: this one takes the place of n.
 		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
+		h.drop(n + 1)
 		return true
 	}
 	h.going, h.to = true, n

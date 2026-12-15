@@ -532,6 +532,69 @@ func TestRouterJSPathBeforeNavigate(t *testing.T) {
 	if rReload.Location() != "/notes" || fbReload.entries[0].url != "/app/notes" {
 		t.Fatalf("reload at root vetoed: loc=%q url=%q", rReload.Location(), fbReload.entries[0].url)
 	}
+
+	// Opening at root with an apostrophe in NewRouter's query normalizes under
+	// HistoryPath before comparing or calling BeforeNavigate.
+	fbQuery, rQuery, hQuery := claimWithURL(t, "/app/", "/notes?name=O'Reilly&title=Go UI", func(_ *Router, ev NavigationEvent) bool {
+		t.Fatalf("unexpected guard call on NewRouter page: %+v", ev)
+		return false
+	})
+	fbQuery.settle(hQuery)
+	inStep(t, fbQuery, rQuery, hQuery)
+	if got := rQuery.browserLocation(js.Global().Get("location")); rQuery.Location() != got || rQuery.Query("name") != "O'Reilly" || rQuery.Query("title") != "Go UI" {
+		t.Fatalf("root query mismatch: loc=%q browser=%q", rQuery.Location(), got)
+	}
+
+	// Vetoing an opening sub-route keeps the normalized initial entry in sync.
+	fbVeto, rVeto, hVeto := claimWithURL(t, "/app/other", "/notes?name=O'Reilly&title=Go UI", func(_ *Router, ev NavigationEvent) bool {
+		if ev.From != "/notes?name=O%27Reilly&title=Go%20UI" || ev.To != "/other" || ev.Kind != NavigateReplace {
+			t.Fatalf("unexpected veto event: %+v", ev)
+		}
+		return false
+	})
+	fbVeto.settle(hVeto)
+	inStep(t, fbVeto, rVeto, hVeto)
+	if got := rVeto.browserLocation(js.Global().Get("location")); rVeto.Location() != got {
+		t.Fatalf("vetoed initial query mismatch: loc=%q browser=%q", rVeto.Location(), got)
+	}
+
+	// Reloading at a non-root slot with a Push redirect keeps preceding entries intact.
+	fbPush, _, _ := routerInBrowserMode(t, HistoryPath, "/app/", "/first", "/keep", "/admin")
+	rPush := NewRouter("/home")
+	rPush.HistoryMode, rPush.BasePath = HistoryPath, "/app/"
+	rPush.BeforeNavigate = func(ev NavigationEvent) bool {
+		if ev.To == "/admin" {
+			rPush.Push("/login")
+		}
+		return true
+	}
+	hPush := &tabHistory{}
+	prevPush := browserHistory
+	browserHistory = hPush
+	t.Cleanup(func() {
+		browserHistory = prevPush
+		if !hPush.popstate.IsUndefined() {
+			hPush.popstate.Release()
+		}
+	})
+	hPush.claim(rPush, &engine{host: &windowHost{}})
+	hPush.later = func(fn func()) { fbPush.later = fn }
+	fbPush.settle(hPush)
+	inStep(t, fbPush, rPush, hPush)
+	if len(fbPush.entries) != 4 || fbPush.entries[0].url != "/app/first" || fbPush.entries[1].url != "/app/keep" ||
+		fbPush.entries[2].url != "/app/home" || fbPush.entries[3].url != "/app/login" {
+		t.Fatalf("reload push corrupted prior entries: %v", fbPush.entries)
+	}
+	fbPush.visit(hPush, -1)
+	fbPush.visit(hPush, -1)
+	if rPush.Location() != "/keep" {
+		t.Fatalf("back to preserved entry after reload push: %q", rPush.Location())
+	}
+	fbPush.visit(hPush, 2)
+	inStep(t, fbPush, rPush, hPush)
+	if rPush.Location() != "/login" {
+		t.Fatalf("forward back to login: %q", rPush.Location())
+	}
 }
 
 func TestRouterJSHistoryMemory(t *testing.T) {
@@ -590,6 +653,43 @@ func TestRouterJSShortHistory(t *testing.T) {
 	fb.settle(h)
 	if got := r.browserLocation(js.Global().Get("location")); got != "/x" {
 		t.Fatalf("browser at %s", got)
+	}
+
+	// Step-by-step Back across an evicted slot with full forward history still
+	// re-anchors cleanly and allows continued Forward, Back, and Push.
+	fb50, r50, h50 := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
+	fb50.max = 50
+	for i := 1; i <= 50; i++ {
+		r50.Push(fmt.Sprintf("/%d", i))
+	}
+	r50.BeforeNavigate = func(NavigationEvent) bool { return true }
+	for range 50 {
+		r50.Back()
+		fb50.settle(h50)
+	}
+	if r50.Location() != "/0" || r50.browserLocation(js.Global().Get("location")) != "/0" || h50.going {
+		t.Fatalf("after 50 backs: router=%s browser=%s going=%v target=%d",
+			r50.Location(), fb50.entries[fb50.at].url, h50.going, h50.to)
+	}
+	r50.Forward()
+	fb50.settle(h50)
+	r50.Forward()
+	fb50.settle(h50)
+	if r50.Location() != "/2" || r50.browserLocation(js.Global().Get("location")) != "/2" {
+		t.Fatalf("forward after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
+	}
+	r50.Back()
+	fb50.settle(h50)
+	r50.Back()
+	fb50.settle(h50)
+	if r50.Location() != "/0" || r50.browserLocation(js.Global().Get("location")) != "/0" {
+		t.Fatalf("back again after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
+	}
+	r50.Push("/end")
+	fb50.settle(h50)
+	inStep(t, fb50, r50, h50)
+	if r50.Location() != "/end" || fb50.entries[fb50.at].url != "/app/end" {
+		t.Fatalf("push after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
 	}
 }
 
