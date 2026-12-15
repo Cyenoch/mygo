@@ -186,7 +186,8 @@ it instant. Pushing another page uses that next page’s settings.
 ## Browser history
 
 In a browser, the first router a window mounts follows the tab's history.
-Back, forward and reload open the page in the URL. By default the router
+Back, forward and reload open the page in the URL. The router keeps up to
+50 pages of history there, as browsers do, and 100 elsewhere. By default the router
 uses the fragment (`ui.HistoryHash`, as in `#/notes/42`). Set `HistoryMode`
 to `ui.HistoryMemory` before `View` to leave the tab to another router.
 

@@ -120,7 +120,7 @@ app.router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
 
 ## 浏览器历史记录
 
-在浏览器中，窗口挂载的第一个路由器会跟随标签页的历史记录。后退、前进和重新加载都会打开 URL 指向的页面。默认使用 URL 片段（`ui.HistoryHash`，如 `#/notes/42`）。在 `View` 前把 `HistoryMode` 设为 `ui.HistoryMemory`，就可以把标签页的历史记录留给其他路由器。
+在浏览器中，窗口挂载的第一个路由器会跟随标签页的历史记录。后退、前进和重新加载都会打开 URL 指向的页面。与浏览器一样，路由器在浏览器中最多保留 50 个历史页面，在其他平台上最多 100 个。默认使用 URL 片段（`ui.HistoryHash`，如 `#/notes/42`）。在 `View` 前把 `HistoryMode` 设为 `ui.HistoryMemory`，就可以把标签页的历史记录留给其他路由器。
 
 要使用路径和查询参数，在 `View` 前把 `HistoryMode` 设为 `ui.HistoryPath`。例如，应用部署在 `/app/` 下时，访问 `/app/auth/callback?code=abc&state=xyz` 会打开 `/auth/callback`，`router.Query("code")` 返回 `"abc"`。打开 `/app/` 本身则显示传给 `NewRouter` 的页面。
 

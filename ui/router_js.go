@@ -14,10 +14,8 @@ import (
 
 func init() {
 	browserHistory = &tabHistory{}
-	// What Chrome and Firefox keep (Safari keeps 100), less the entry of a
-	// location typed that BeforeNavigate refuses: the tab has each of the
-	// router's.
-	maxHistory = 49
+	// What Chrome and Firefox keep; Safari keeps 100.
+	maxHistory = 50
 }
 
 // tabHistory is the history of the browser's tab: the router following
@@ -38,6 +36,9 @@ type tabHistory struct {
 	// popstate says it did: what the router does meanwhile waits for it.
 	going bool
 	to    int
+	// again tells that it was asked to a second time, from a standstill, as
+	// it went elsewhere.
+	again bool
 	// pops counts the popstates, and later runs a function once none came
 	// for a moment.
 	pops  int
@@ -148,6 +149,7 @@ func (h *tabHistory) sync() {
 	// A location typed in drops the browser's entries after it, the
 	// router's among them: they follow its last.
 	r.base = min(r.base, h.last+1)
+	h.forget()
 	for i, e := range r.entries {
 		if e.inTab {
 			continue
@@ -168,7 +170,65 @@ func (h *tabHistory) sync() {
 		}
 		e.inTab = true
 	}
+	if r.base < h.first() {
+		// The browser forgot some as others were pushed.
+		h.sync()
+		return
+	}
 	h.goTo(r.base + r.at)
+}
+
+// first returns the number of the first entry the browser can go back to
+// in the app. Chrome does not always forget its oldest entry: it prefers
+// those the user did nothing at, keeping a page before the app. So its
+// Navigation API counts the app's; without one, the entries the tab had
+// before count too.
+func (h *tabHistory) first() int {
+	entries, i, ok := tabEntries()
+	if !ok {
+		return h.last - js.Global().Get("history").Get("length").Int() + 1
+	}
+	n, numbered := entryNumber(historyState())
+	if !numbered {
+		n = h.at
+	}
+	for ; i > 0 && entries.Index(i-1).Get("sameDocument").Bool(); i-- {
+		n--
+	}
+	return n
+}
+
+// tabEntries returns the tab's entries around the app's and the index of
+// the one shown, in a browser with the Navigation API.
+func tabEntries() (entries js.Value, at int, ok bool) {
+	nav := js.Global().Get("navigation")
+	if !nav.Truthy() || !nav.Get("currentEntry").Truthy() {
+		return js.Value{}, 0, false
+	}
+	return nav.Call("entries"), nav.Get("currentEntry").Get("index").Int(), true
+}
+
+// forget drops the router's entries the browser forgot, as a location
+// typed in, which BeforeNavigate refused, took the place of its first. If
+// the one shown is among them, it and those after it are written anew from
+// the browser's first on.
+func (h *tabHistory) forget() {
+	r, first := h.r, h.first()
+	if r.base >= first {
+		return
+	}
+	n := min(first-r.base, r.at)
+	r.entries = r.entries[n:]
+	r.at -= n
+	r.base += n
+	if r.base < first {
+		r.entries = r.entries[:min(len(r.entries), h.last-first+1)]
+		r.base = first
+		for _, e := range r.entries {
+			e.inTab = false
+		}
+	}
+	r.changed()
 }
 
 // goTo takes the browser to entry n and reports whether it is there
@@ -177,16 +237,17 @@ func (h *tabHistory) goTo(n int) bool {
 	if n == h.at {
 		return true
 	}
-	history := js.Global().Get("history")
-	if h.last-n >= history.Get("length").Int() {
-		// A browser set to keep fewer entries than maxHistory goes nowhere
-		// past its first: this one takes the place of n.
-		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
-		h.drop(n + 1)
-		return true
+	d := n - h.at
+	if entries, i, ok := tabEntries(); ok && i+d >= entries.Length() {
+		// The browser forgot some on the way.
+		if d = entries.Length() - 1 - i; d <= 0 {
+			h.drop(h.at + 1)
+			h.sync()
+			return false
+		}
 	}
 	h.going, h.to = true, n
-	history.Call("go", n-h.at)
+	js.Global().Get("history").Call("go", d)
 	return false
 }
 
@@ -219,13 +280,29 @@ func (h *tabHistory) popped(state js.Value, loc string) {
 	n, numbered := entryNumber(state)
 	if numbered && h.going && n != h.to {
 		h.at, h.last = n, max(h.last, n)
-		h.later(func() { h.going = false; h.sync() })
+		if k := h.to - h.r.base; h.again && k >= 0 && k < len(h.r.entries) {
+			// Nor did it from a standstill: the browser forgot the entry,
+			// which is written here, and sync writes those after it.
+			if n > h.to {
+				h.write("replaceState", h.to, h.r.entries[k].loc)
+				h.drop(h.to + 1)
+				h.r.entries[k].inTab = true
+			} else {
+				h.drop(n + 1)
+			}
+		}
+		h.later(func() { h.going = false; h.sync(); h.again = h.going })
 		return
 	}
+	h.again = false
 	asked := h.going
 	h.going = false
 	if numbered {
 		h.at, h.last = n, max(h.last, n)
+		if k := n - h.r.base; k >= 0 && k < len(h.r.entries) && h.r.entries[k].loc != loc {
+			// One of the same number left from before others were written.
+			h.r.entries[k].inTab = false
+		}
 	} else {
 		n = h.at + 1
 		h.drop(n)
@@ -265,7 +342,7 @@ func (h *tabHistory) follow(n int, loc string, numbered bool) {
 	switch k {
 	case -1:
 		e.pages, _ = r.shared(r.entries[0], p)
-		r.entries = append([]*routeEntry{e}, r.entries[:min(len(r.entries), maxHistory-1)]...)
+		r.entries = append([]*routeEntry{e}, r.entries...)
 		r.base--
 		r.at, r.step = 0, -1
 		r.changed()

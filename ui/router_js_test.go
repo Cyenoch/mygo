@@ -128,9 +128,15 @@ type fakeBrowser struct {
 	entries []fakeBrowserEntry
 	at      int
 	goCalls []int
-	// max is how many entries it keeps, 0 for all.
+	// max is how many entries it keeps, 0 for all. evict, if set, chooses
+	// the one forgotten in place of the first, as in Chrome, which keeps a
+	// page before the app.
 	max       int
+	evict     func() int
 	pendingGo []int
+	// user tells the user's own moves from those asked for, which never
+	// leave the app.
+	user bool
 	// later is what waits for it to stand still.
 	later func()
 }
@@ -143,6 +149,7 @@ func normalizeFakeURL(raw, base string) string {
 func installFakeBrowser(t *testing.T, initialURL string) *fakeBrowser {
 	t.Helper()
 	fb := &fakeBrowser{
+		user:    true,
 		entries: []fakeBrowserEntry{{state: js.Null(), url: normalizeFakeURL(initialURL, "/")}},
 	}
 	g := js.Global()
@@ -171,9 +178,7 @@ func installFakeBrowser(t *testing.T, initialURL string) *fakeBrowser {
 	pushFn = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		st, u := args[0], normalizeFakeURL(args[2].String(), fb.entries[fb.at].url)
 		fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: st, url: u})
-		if n := len(fb.entries) - fb.max; fb.max > 0 && n > 0 {
-			fb.entries = fb.entries[n:]
-		}
+		fb.full()
 		fb.at = len(fb.entries) - 1
 		syncBrowser()
 		return nil
@@ -214,11 +219,61 @@ func installFakeBrowser(t *testing.T, initialURL string) *fakeBrowser {
 	return fb
 }
 
+// full forgets an entry past max, and reports whether it did.
+func (fb *fakeBrowser) full() bool {
+	if fb.max == 0 || len(fb.entries) <= fb.max {
+		return false
+	}
+	i := 0
+	if fb.evict != nil {
+		i = fb.evict()
+	}
+	fb.entries = slices.Delete(fb.entries, i, i+1)
+	return true
+}
+
+// before has the tab show a page before the app's, and the browser have
+// the Navigation API and forget the entry evict returns.
+func (fb *fakeBrowser) before(t *testing.T, evict func() int) {
+	fb.entries = slices.Insert(fb.entries, 0, fakeBrowserEntry{state: js.Null(), url: foreignURL})
+	fb.at++
+	fb.evict = evict
+	g := js.Global()
+	g.Get("history").Set("length", len(fb.entries))
+	list := js.FuncOf(func(js.Value, []js.Value) any {
+		var out []any
+		for _, e := range fb.entries {
+			out = append(out, map[string]any{"sameDocument": e.url != foreignURL})
+		}
+		return out
+	})
+	index := js.FuncOf(func(js.Value, []js.Value) any { return fb.at })
+	cur, nav := g.Get("Object").New(), g.Get("Object").New()
+	g.Get("Object").Call("defineProperty", cur, "index", map[string]any{"get": index})
+	nav.Set("entries", list)
+	nav.Set("currentEntry", cur)
+	prev := g.Get("navigation")
+	g.Set("navigation", nav)
+	t.Cleanup(func() {
+		g.Set("navigation", prev)
+		list.Release()
+		index.Release()
+	})
+}
+
+const foreignURL = "/elsewhere"
+
 // goTo goes d entries on, as the browser's buttons do, and tells h.
 func (fb *fakeBrowser) goTo(h *tabHistory, d int) {
 	at := fb.at + d
 	if d == 0 || at < 0 || at >= len(fb.entries) {
 		return
+	}
+	if fb.entries[at].url == foreignURL {
+		if fb.user {
+			return
+		}
+		panic("the router left the app")
 	}
 	fb.at, fb.later = at, nil
 	cur := fb.entries[at]
@@ -245,7 +300,9 @@ func (fb *fakeBrowser) settle(h *tabHistory) {
 		}
 		d := fb.pendingGo[0]
 		fb.pendingGo = fb.pendingGo[1:]
+		fb.user = false
 		fb.goTo(h, d)
+		fb.user = true
 	}
 }
 
@@ -259,8 +316,7 @@ func (fb *fakeBrowser) visit(h *tabHistory, d int) {
 func (fb *fakeBrowser) typed(h *tabHistory, loc string) {
 	u := normalizeFakeURL(h.r.browserURLFor(loc), fb.entries[fb.at].url)
 	fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: js.Null(), url: u})
-	if fb.max > 0 && len(fb.entries) > fb.max {
-		fb.entries = fb.entries[1:]
+	if fb.full() {
 		fb.at--
 	}
 	js.Global().Get("history").Set("length", len(fb.entries))
@@ -646,7 +702,7 @@ func TestRouterJSHistoryMemory(t *testing.T) {
 	}
 }
 
-// A browser set to keep fewer entries than the router shows its page still.
+// With a browser set to keep few entries, the router goes back as far as it.
 func TestRouterJSShortHistory(t *testing.T) {
 	fb, r, h := routerInBrowser(t, "/a")
 	fb.max = 5
@@ -655,7 +711,8 @@ func TestRouterJSShortHistory(t *testing.T) {
 	}
 	r.Go(-20)
 	fb.settle(h)
-	if r.Location() != "/a" || r.browserLocation(js.Global().Get("location")) != "/a" || h.going {
+	inStep(t, fb, r, h)
+	if r.CanGoBack() || fb.at != 0 {
 		t.Fatalf("router at %s, browser at %s, going %v", r.Location(), r.browserLocation(js.Global().Get("location")), h.going)
 	}
 	r.Push("/x")
@@ -683,7 +740,7 @@ func TestRouterJSFullHistory(t *testing.T) {
 	r.Go(-100)
 	fb.settle(h)
 	inStep(t, fb, r, h)
-	first := 60 - maxHistory + 1
+	first := 61 - fb.max + 1 // of 0 to 60 and the one typed
 	if want := fmt.Sprintf("/%d", first); r.Location() != want {
 		t.Fatalf("first page %s, want %s", r.Location(), want)
 	}
@@ -705,17 +762,30 @@ func TestRouterJSRandom(t *testing.T) {
 		// router goes to first, and far how far a move goes.
 		max, pages, far int
 		seeds           uint64
+		// chrome has a page before the app's, which the browser keeps as
+		// it forgets the app's first; holes has it forget any of the app's.
+		chrome, holes bool
 	}{
-		{"hash", HistoryHash, "", 0, 3, 3, 3000},
-		{"path", HistoryPath, "/app", 0, 3, 3, 1500},
-		{"full", HistoryPath, "/app", 50, 60, 60, 1000},
-		{"short", HistoryPath, "/app", 5, 3, 3, 1000},
+		{"hash", HistoryHash, "", 0, 3, 3, 3000, false, false},
+		{"path", HistoryPath, "/app", 0, 3, 3, 1500, false, false},
+		{"full", HistoryPath, "/app", 50, 60, 60, 100, false, false},
+		{"short", HistoryPath, "/app", 5, 3, 3, 500, false, false},
+		{"chrome", HistoryPath, "/app", 50, 60, 60, 30, true, false},
+		{"holes", HistoryPath, "/app", 10, 12, 10, 500, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for seed := range tc.seeds {
 				rnd := rand.New(rand.NewPCG(seed, uint64(tc.mode)+uint64(tc.max)*8))
 				fb, r, h := routerInBrowserMode(t, tc.mode, tc.base, "/0")
 				fb.max = tc.max
+				if tc.chrome {
+					fb.before(t, func() int {
+						if tc.holes {
+							return 1 + rnd.IntN(fb.max-1)
+						}
+						return 1
+					})
+				}
 				page := 0
 				for page < tc.pages-1 {
 					page++
@@ -742,19 +812,25 @@ func TestRouterJSRandom(t *testing.T) {
 				verify := func() {
 					t.Helper()
 					fb.settle(h)
-					if tc.max == 0 || tc.max > maxHistory {
+					if !tc.holes && (tc.max == 0 || tc.max >= maxHistory) {
 						inStep(t, fb, r, h)
 						return
 					}
 					n, ok := entryNumber(historyState())
 					if !ok || n != r.base+r.at || h.going || len(fb.pendingGo) > 0 ||
 						r.browserLocation(js.Global().Get("location")) != r.Location() {
-						t.Fatalf("seed %d: browser at %d of %q, entry %d; router at %d of %d, from %d; going %v",
-							seed, fb.at, fb.entries, n, r.at, len(r.entries), r.base, h.going)
+						t.Fatalf("seed %d: browser at %d of %d, entry %d; router at %d of %d, from %d; going %v",
+							seed, fb.at, len(fb.entries), n, r.at, len(r.entries), r.base, h.going)
 					}
 				}
 				for range 12 {
-					switch rnd.IntN(8) {
+					step := rnd.IntN(8)
+					if tc.chrome && step >= 3 && step <= 5 {
+						// A user going back just as the router does, by as
+						// many pages, would leave the app.
+						fb.settle(h)
+					}
+					switch step {
 					case 0, 1, 2:
 						move()
 					case 3, 4:
@@ -792,6 +868,7 @@ func TestRouterBrowserBackPastReload(t *testing.T) {
 		})
 	}, 400, 300)
 	defer tt.Close()
+	installFakeBrowser(t, "#/home")
 	h := tabHistory{r: r}
 	h.popped(js.ValueOf(map[string]any{stateKey: 0}), "/home")
 	tt.Frame()
