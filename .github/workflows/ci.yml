@@ -437,10 +437,12 @@ jobs:
           go build $(go list -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v /cmd/mygo)
           go vet $(go list ./... | grep -v /cmd/mygo)
           go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./internal/web ./internal/gpu/gl
+          # The router and the tab's history, with a history of its test's.
+          go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run TestRouterJS ./ui
           # The canvas engine's line breaking, with a canvas of its test's.
           go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'TestCanvas|TestKeepWords|TestClusterRunHost' ./internal/text
           # The router in the tab's URL.
-          go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'TestRouterJS|TestRouterBrowser|TestRouterBasePath' ./ui
+          go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'TestRouterBrowser|TestRouterBasePath' ./ui
       # Main's jobs save GOCACHE for the next runs: only what they used.
       # Pull requests, which save nothing, trim it all the same, for a
       # change of trim.go to run before main's jobs do.

@@ -327,19 +327,20 @@ func (h *tabHistory) follow(n int, loc string, numbered bool) {
 	e := &routeEntry{loc: loc, inTab: true}
 	switch k {
 	case -1:
-		e.pages = r.shared(r.entries[0], p)
+		e.pages, _ = r.shared(r.entries[0], p)
 		r.entries = append([]*routeEntry{e}, r.entries...)
 		r.base--
 		r.at, r.step = 0, -1
 		r.changed()
 	case len(r.entries):
 		r.at = k - 1
-		e.pages = r.shared(r.entries[r.at], p)
+		e.pages, _ = r.shared(r.entries[r.at], p)
 		r.add(e)
 	default:
-		// Out of what the router knows: the entry starts its history anew.
+		// The entry starts the history anew, but its number still tells
+		// which way the browser went.
+		r.step = k - r.at
 		r.entries, r.at, r.base = []*routeEntry{e}, 0, n
-		r.step = 0
 		r.changed()
 	}
 }
