@@ -124,6 +124,7 @@ func (f *fingers) router(v any) {
 func (st *routerStack) screens() []platform.StackScreen {
 	r := st.router
 	r.track()
+	r.popSignal().Get()
 	r.current()
 	screens := make([]platform.StackScreen, 0, r.at+1)
 	for i, en := range r.entries[:r.at+1] {

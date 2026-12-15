@@ -112,6 +112,8 @@ type Router struct {
 	// stack (router_stack.go), stackMoves while the system moves them
 	// itself.
 	stacked, stackMoves bool
+	// popChanged wakes the stack when a page adds or removes a PreventPop binding.
+	popChanged *reactive.Signal[struct{}]
 	// step is the way the latest navigation went in the history, which
 	// PageSlide slides by: forward (Push, Forward, ReplaceForward) above 0,
 	// back below, and 0 in place (Replace).
@@ -210,6 +212,15 @@ func (r *Router) madeSignal() *reactive.Signal[uint64] {
 		r.made = reactive.NewSignal[uint64](0).OwnedWrite()
 	}
 	return r.made
+}
+
+// Only the stack follows these changes. A Dynamic that reads Title can
+// itself register a PreventPop binding each time it runs.
+func (r *Router) popSignal() *reactive.Signal[struct{}] {
+	if r.popChanged == nil {
+		r.popChanged = reactive.NewSignalFunc(struct{}{}, nil).OwnedWrite()
+	}
+	return r.popChanged
 }
 
 // track subscribes what is being bound to the router's changes.
@@ -583,10 +594,10 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 func (r *Route) PreventPop[V BoolValue](v V) {
 	on := reactive.NewSignal(false).OwnedWrite()
 	bindBool(v, on.Set)
-	made := r.router.madeSignal()
-	reactive.OnCleanup(made.Notify)
+	changed := r.router.popSignal()
+	reactive.OnCleanup(changed.Notify)
 	r.page.preventPop.add(on)
-	made.Notify()
+	changed.Notify()
 }
 
 // OnPopAttempt calls fn when the user taps the back button while PreventPop

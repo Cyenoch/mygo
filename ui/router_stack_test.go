@@ -169,6 +169,31 @@ func TestRouterSystemStackTitle(t *testing.T) {
 	}
 }
 
+func TestRouterSystemStackPreventPopWithTitle(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	title := NewSignal("Editor")
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit") {
+				rt.Title(title)
+				Dynamic(func() {
+					Text(r.Title())
+					rt.PreventPop(true)
+				})
+			}
+		})
+	}, 400, 600)
+	r.Push("/edit")
+	tt.Frame()
+	title.Set("Draft")
+	tt.Frame()
+	if !tt.HasText("Draft") || !s.last()[1].PreventPop {
+		t.Errorf("after renaming the editor: %q, stack %+v", tt.Texts(), s.last())
+	}
+}
+
 // The router going away takes the stack away.
 func TestRouterSystemStackGoes(t *testing.T) {
 	s := &stackHost{can: true, moves: true}
