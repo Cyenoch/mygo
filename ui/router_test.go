@@ -877,6 +877,48 @@ func TestRouteActiveNoOverlapAndNoFalseWake(t *testing.T) {
 	}
 }
 
+// TestRouteActiveBetweenLayouts checks that a page inside a layout goes
+// inactive with it, before the page inside the next layout is made.
+func TestRouteActiveBetweenLayouts(t *testing.T) {
+	r := NewRouter("/s/a")
+	r.Transition = PageNone
+	var inner []*Route
+	var seen []string
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if !rt.Match("/s/{rest...}") && !rt.Match("/t/{rest...}") {
+				t.Errorf("no layout for %s", rt.Path())
+				return
+			}
+			rt.View(func(in *Route) {
+				inner = append(inner, in)
+				Effect(func() {
+					if !in.Active() {
+						return
+					}
+					for _, o := range inner {
+						if o != in && Untrack(o.Active) {
+							seen = append(seen, Untrack(o.Location)+" with "+Untrack(in.Location))
+						}
+					}
+				})
+				Text(in.Location)
+			})
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/t/b")
+	tt.Frame()
+	r.Back()
+	tt.Frame()
+	if len(seen) != 0 {
+		t.Errorf("active at once: %q", seen)
+	}
+	if len(inner) != 2 || !inner[0].Active() || inner[1].Active() {
+		t.Errorf("after going back: %d inner pages, want the first of 2 active", len(inner))
+	}
+}
+
 func TestRouteLocation(t *testing.T) {
 	r := NewRouter("/search?tag=a&tag=b&q=go")
 	r.Transition = PageNone
