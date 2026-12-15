@@ -5,6 +5,7 @@ package ui
 import (
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"syscall/js"
 	"time"
@@ -37,7 +38,9 @@ type tabHistory struct {
 	pops  int
 	later func(fn func())
 	// popping tells that the router follows the browser (popped).
-	popping  bool
+	popping bool
+	// cap is the browser history limit, learned once an entry is evicted.
+	cap      int
 	popstate js.Func
 }
 
@@ -142,27 +145,42 @@ func (h *tabHistory) sync() {
 	// A location typed in drops the browser's entries after it, the
 	// router's among them: they follow its last.
 	r.base = min(r.base, h.last+1)
-	for i, e := range r.entries {
-		if e.inTab {
-			continue
+	for {
+		start, end := 0, len(r.entries)
+		if h.cap > 0 {
+			start = max(0, r.at-h.cap+1)
+			end = min(len(r.entries), start+h.cap)
 		}
-		n, final := r.base+i, i == len(r.entries)-1
-		// The browser's entries after the router's last go as it is pushed.
-		if h.last >= n && (i == 0 || h.at != n-1 && (!final || h.last == n)) {
-			if !h.goTo(n) {
-				return
+		for i := start; i < end; i++ {
+			e := r.entries[i]
+			if e.inTab {
+				continue
 			}
-			h.write("replaceState", n, e.loc)
-		} else {
-			if !h.goTo(n - 1) {
-				return
+			n, final := r.base+i, i == len(r.entries)-1
+			// The browser's entries after the router's last go as it is pushed.
+			if h.last >= n && (i == start || h.at != n-1 && (!final || h.last == n)) {
+				if !h.goTo(n) {
+					return
+				}
+				h.write("replaceState", n, e.loc)
+			} else {
+				if !h.goTo(n - 1) {
+					return
+				}
+				h.write("pushState", n, e.loc)
+				h.drop(n + 1)
 			}
-			h.write("pushState", n, e.loc)
-			h.drop(n + 1)
+			e.inTab = true
 		}
-		e.inTab = true
+		if !h.goTo(r.base + r.at) {
+			return
+		}
+		// goTo may re-anchor an evicted entry and drop those after it;
+		// loop once to push the forward entries that still fit.
+		if h.cap == 0 || !slices.ContainsFunc(r.entries[r.at+1:end], func(e *routeEntry) bool { return !e.inTab }) {
+			return
+		}
 	}
-	h.goTo(r.base + r.at)
 }
 
 // goTo takes the browser to entry n and reports whether it is there
@@ -172,9 +190,17 @@ func (h *tabHistory) goTo(n int) bool {
 		return true
 	}
 	history := js.Global().Get("history")
-	if n < h.at && h.last-n >= history.Get("length").Int() {
+	if length := history.Get("length").Int(); n < h.at && h.last-n >= length {
 		// Browsers keep fewer entries than a router (50, in Chrome), and
-		// go nowhere past their first: this one takes the place of n.
+		// go nowhere past their first: move to the oldest entry first so
+		// replacing it leaves nothing stale behind it.
+		h.cap = max(h.cap, length)
+		oldest := h.last - length + 1
+		if h.at > oldest {
+			h.going, h.to = true, oldest
+			history.Call("go", oldest-h.at)
+			return false
+		}
 		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
 		h.drop(n + 1)
 		return true

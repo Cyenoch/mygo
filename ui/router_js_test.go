@@ -691,6 +691,85 @@ func TestRouterJSShortHistory(t *testing.T) {
 	if r50.Location() != "/end" || fb50.entries[fb50.at].url != "/app/end" {
 		t.Fatalf("push after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
 	}
+
+	// Browser Forward after eviction goes to /1 (not /2), and vetoing returns
+	// to index 0 (/0), leaving Push("/finish") intact.
+	for _, allow := range []bool{true, false} {
+		fbF, rF, hF := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
+		fbF.max = 50
+		for i := 1; i <= 50; i++ {
+			rF.Push(fmt.Sprintf("/%d", i))
+		}
+		for range 50 {
+			rF.Back()
+			fbF.settle(hF)
+		}
+		var gotEv []NavigationEvent
+		rF.BeforeNavigate = func(ev NavigationEvent) bool {
+			gotEv = append(gotEv, ev)
+			return allow
+		}
+		fbF.visit(hF, 1)
+		if !slices.Equal(gotEv, []NavigationEvent{{"/0", "/1", NavigateForward}}) {
+			t.Fatalf("allow=%v forward guard events: %+v", allow, gotEv)
+		}
+		wantLoc, wantIdx := "/0", 0
+		if allow {
+			wantLoc, wantIdx = "/1", 1
+		}
+		if hF.going || rF.Location() != wantLoc || fbF.at != wantIdx || rF.browserLocation(js.Global().Get("location")) != wantLoc {
+			t.Fatalf("allow=%v after forward: idx=%d loc=%q browser=%q going=%v", allow, fbF.at, rF.Location(), fbF.entries[fbF.at].url, hF.going)
+		}
+		rF.BeforeNavigate = nil
+		rF.Push("/finish")
+		fbF.settle(hF)
+		inStep(t, fbF, rF, hF)
+		if fbF.entries[fbF.at].url != "/app/finish" {
+			t.Fatalf("allow=%v push after forward: %v", allow, fbF.entries[fbF.at].url)
+		}
+	}
+
+	// 51 pushes in a 50-entry browser + 51 Back() calls leaves /0 at index 0
+	// with no stale forward entries behind it, and supports vetoed/allowed Back
+	// after Forward as well as subsequent Push.
+	fb51, r51, h51 := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
+	fb51.max = 50
+	for i := 1; i <= 51; i++ {
+		r51.Push(fmt.Sprintf("/%d", i))
+	}
+	for range 51 {
+		r51.Back()
+		fb51.settle(h51)
+	}
+	if fb51.at != 0 || fb51.entries[0].url != "/app/0" || r51.Location() != "/0" {
+		t.Fatalf("after 51 backs: at=%d first=%q loc=%q", fb51.at, fb51.entries[0].url, r51.Location())
+	}
+	fb51.visit(h51, -1) // no-op at index 0; must not navigate forward to /50
+	if r51.Location() != "/0" || fb51.at != 0 {
+		t.Fatalf("browser back at /0 moved to %q (at=%d)", r51.Location(), fb51.at)
+	}
+	// Go Forward to /1, veto Back to /0, then allow Back to /0 and Push("/finish").
+	fb51.visit(h51, 1)
+	if r51.Location() != "/1" {
+		t.Fatalf("forward to /1: %q", r51.Location())
+	}
+	r51.BeforeNavigate = func(NavigationEvent) bool { return false }
+	fb51.visit(h51, -1)
+	if h51.going || r51.Location() != "/1" || fb51.at != 1 || r51.browserLocation(js.Global().Get("location")) != "/1" {
+		t.Fatalf("vetoed back after 51-push eviction: at=%d loc=%q browser=%q going=%v",
+			fb51.at, r51.Location(), fb51.entries[fb51.at].url, h51.going)
+	}
+	r51.BeforeNavigate = nil
+	fb51.visit(h51, -1)
+	if r51.Location() != "/0" || fb51.at != 0 {
+		t.Fatalf("allowed back to /0: at=%d loc=%q", fb51.at, r51.Location())
+	}
+	r51.Push("/finish")
+	fb51.settle(h51)
+	inStep(t, fb51, r51, h51)
+	if fb51.entries[fb51.at].url != "/app/finish" {
+		t.Fatalf("push /finish after 51-push eviction: %q", fb51.entries[fb51.at].url)
+	}
 }
 
 // Whatever the app, its guard and the browser's user do, in whatever
