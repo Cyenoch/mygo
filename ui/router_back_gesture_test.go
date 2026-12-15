@@ -136,6 +136,17 @@ func TestRouterBackPreviewAfterJump(t *testing.T) {
 			if b.Valid() != (optOut == "/a") || r.Path() != "/about" {
 				t.Fatalf("cancelled at %s with /b mounted %v", r.Path(), b.Valid())
 			}
+			// Interrupt the slide back with a jump to the same layout's other page.
+			timers := tt.Timers()
+			preview().Cancel()
+			tt.Frame()
+			r.Go(-2)
+			tt.Advance(slideTime)
+			if len(tt.Texts()) != 1 || !tt.HasExactText("/a") || tt.Timers() != timers {
+				t.Fatalf("interrupted at %s, showing %q with %d timers", r.Path(), tt.Texts(), tt.Timers())
+			}
+			r.Go(2)
+			tt.Advance(slideTime)
 			g := preview()
 			before := b
 			g.Finish()

@@ -24,6 +24,8 @@ const predictiveReach = 0.35
 // pagePeek is a gesture's page before, under the page shown.
 type pagePeek struct {
 	v *routeView
+	// entry distinguishes pages that share the layout beneath the gesture.
+	entry *routeEntry
 	// under is the page before, and shown the page the gesture takes
 	// back.
 	under, shown *routePage
@@ -162,7 +164,7 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	}
 	under := v.show(id, prev)
 	shown := v.pages[v.shown]
-	p := &pagePeek{v: v, under: under, shown: shown, loc: loc}
+	p := &pagePeek{v: v, entry: prev, under: under, shown: shown, loc: loc}
 	// The page shown in front, over the one before.
 	e.unlink(shown.frame.id)
 	e.insert(v.stage.id, shown.frame.id, 0)

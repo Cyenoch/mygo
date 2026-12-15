@@ -888,11 +888,10 @@ func (v *routeView) update() {
 			old.focus, old.focusGen = e.focused, e.n(e.focused).gen
 		}
 	}
-	// A gesture going back that showed the page goes on from where it
-	// left it; to another page it stops.
+	// Continue the gesture only for the entry it previewed.
 	swiped := float32(-1)
 	if v.unpeek != nil {
-		if v.peek != nil && v.peek.under.id == id {
+		if v.peek != nil && v.peek.entry == cur {
 			swiped = v.peekX
 		}
 		v.unpeek(swiped < 0)
