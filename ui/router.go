@@ -66,7 +66,8 @@ type Router struct {
 	// Transition is how pages replace each other, and Animation, if set,
 	// how they move: by default easing out over 250 ms as they slide,
 	// 150 ms as they fade, and 300 ms as they fade into each other
-	// (PageMatch).
+	// (PageMatch). Route.Transition and Route.Animation override them
+	// for a page.
 	Transition PageTransition
 	Animation  *Animation
 
@@ -125,7 +126,7 @@ type Router struct {
 	stacked, stackMoves bool
 	// popChanged wakes the stack when a page adds or removes a PreventPop binding.
 	popChanged *reactive.Signal[struct{}]
-	// step is the way the latest navigation went in the history, which
+	// step is the way the latest page change went in the history, which
 	// PageSlide slides by: forward (Push, Forward, ReplaceForward) above 0,
 	// back below, and 0 in place (Replace).
 	step int
@@ -309,13 +310,14 @@ func escapeParts(escaped string) string {
 }
 
 // shared returns the pages of entry e that an entry of path p, escaped,
-// shares: all of them for the same path, else those of the layouts whose
-// part of the path p keeps.
-func (r *Router) shared(e *routeEntry, p string) []uint64 {
-	if p == escapedPathOf(e.loc) {
-		return slices.Clone(e.pages)
+// shares, and whether the path is the same. A change of query alone
+// keeps all pages, a change of path only the layouts the paths share.
+func (r *Router) shared(e *routeEntry, p string) ([]uint64, bool) {
+	old := escapedPathOf(e.loc)
+	if p == old {
+		return slices.Clone(e.pages), true
 	}
-	parts, from := pathParts(p), pathParts(escapedPathOf(e.loc))
+	parts, from := pathParts(p), pathParts(old)
 	n := 0
 	for n < len(e.pages) {
 		k, ok := r.layouts[e.pages[n]]
@@ -324,7 +326,7 @@ func (r *Router) shared(e *routeEntry, p string) []uint64 {
 		}
 		n++
 	}
-	return slices.Clone(e.pages[:n])
+	return slices.Clone(e.pages[:n]), false
 }
 
 // Push goes to the page at target, after the page shown, whose later
@@ -339,7 +341,8 @@ func (r *Router) Push(target string) {
 	if !ok || loc == cur.loc {
 		return
 	}
-	e := &routeEntry{loc: loc, pages: r.shared(cur, p)}
+	e := &routeEntry{loc: loc}
+	e.pages, _ = r.shared(cur, p)
 	r.entries = append(r.entries[:r.at+1], e)
 	if n := len(r.entries) - maxHistory; n > 0 {
 		r.entries = r.entries[n:]
@@ -359,10 +362,9 @@ func (r *Router) Push(target string) {
 // keeping its elements, as a search page following what is typed.
 func (r *Router) Replace(target string) { r.replace(target, 0) }
 
-// ReplaceForward is Replace that a PageSlide router slides in from the
-// right, as Push does, with the page replaced sliding away under it: a
-// page the history should not return from, as the first page after a
-// splash or a sign-in. Other transitions show it as Replace does.
+// ReplaceForward is Replace with the forward motion of Push for PageSlide
+// and PageSlideFade, as for the first page after a splash or a sign-in.
+// Other transitions show it as Replace does.
 func (r *Router) ReplaceForward(target string) { r.replace(target, 1) }
 
 func (r *Router) replace(target string, step int) {
@@ -374,7 +376,12 @@ func (r *Router) replace(target string, step int) {
 	if len(r.entries) == 0 {
 		r.entries = []*routeEntry{e}
 	} else {
-		e.pages = r.shared(r.entries[r.at], p)
+		var samePath bool
+		e.pages, samePath = r.shared(r.entries[r.at], p)
+		if samePath {
+			// Back and a change of query in one handler still go back.
+			step = r.step
+		}
 		r.entries[r.at] = e
 	}
 	r.step = step
@@ -673,6 +680,17 @@ func (r *Route) Title[V StringValue](v V) {
 // transition and make it anew on return.
 func (r *Route) KeepAlive(keep bool) { r.page.noKeepAlive = !keep }
 
+// Transition overrides the router's Transition when going forward to
+// this page, replacing another with it or going back from it. PageNone
+// shows the change at once.
+func (r *Route) Transition(t PageTransition) {
+	r.page.transition, r.page.hasTransition = t, true
+}
+
+// Animation overrides the router's Animation for the same changes as
+// Transition, whether or not the page sets a transition of its own.
+func (r *Route) Animation(a Animation) { r.page.anim = &a }
+
 // HideTabs hides the bar of tabs while the page shows, when v is true, as
 // UIKit's hidesBottomBarWhenPushed: on a phone, in a bar of tabs, the bar
 // goes away while the page shows, and comes back when the router goes back
@@ -798,10 +816,21 @@ type routePage struct {
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs), and
 	// noKeepAlive that it goes once out of sight (Route.KeepAlive).
-	hideTabs     bool
-	noKeepAlive  bool
-	preventPop   popBindings[*reactive.Signal[bool]]
-	onPopAttempt popBindings[func()]
+	hideTabs    bool
+	noKeepAlive bool
+	// PageAuto is itself an override, so record whether Transition was called.
+	transition    PageTransition
+	hasTransition bool
+	anim          *Animation
+	preventPop    popBindings[*reactive.Signal[bool]]
+	onPopAttempt  popBindings[func()]
+}
+
+func (pg *routePage) pageTransition() PageTransition {
+	if pg.hasTransition {
+		return pg.transition
+	}
+	return pg.view.r.Transition
 }
 
 // pageStyle returns the style of the element holding a page.
@@ -893,13 +922,14 @@ func newRouteView(c *Context, r *Router, box Element, parent *Route, fn func(*Ro
 				parentActive = false
 			}
 		}
-		reactive.Untrack(func() struct{} { v.update(parentActive); return struct{}{} })
+		reactive.Untrack(func() struct{} { v.showPage(parentActive); return struct{}{} })
 	})
 }
 
-// update shows the page of the entry shown, if the view shows it: a
-// layout's view only while its layout shows and is active.
-func (v *routeView) update(parentActive bool) {
+// showPage follows the current entry while the view's layout shows and is active.
+// Naming this update would make the linker keep it through tipper.update
+// in apps with touch input but no router.
+func (v *routeView) showPage(parentActive bool) {
 	r, e := v.r, v.c.e
 	cur := r.current()
 	if !parentActive {
@@ -1046,7 +1076,13 @@ func (v *routeView) make(id uint64, cur *routeEntry, active bool) *routePage {
 // it slide on from there.
 func (v *routeView) transition(old, pg *routePage, from, to string, swiped float32) bool {
 	r, e := v.r, v.c.e
-	if r.Transition == PageNone || e.instant || r.stackMoves {
+	// Going back undoes the transition of the page we leave.
+	owner := pg
+	if r.step < 0 {
+		owner = old
+	}
+	kind := owner.pageTransition()
+	if kind == PageNone || e.instant || r.stackMoves {
 		// The system's stack moves the pages itself.
 		return false
 	}
@@ -1054,7 +1090,7 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 	if swiped >= 0 {
 		dir = -1
 	} else if !e.reduceMotion {
-		switch r.Transition {
+		switch kind {
 		case PageAuto:
 			offset := 0
 			if v.parent != nil {
@@ -1080,7 +1116,7 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 	if e.motion == nil {
 		e.motion = motionCode{}
 	}
-	anim := r.animation(dir)
+	anim := owner.animation(dir)
 	tr := &Transition{Animation: anim, Opacity: true, Pose: true}
 	page := pageStyle()
 	// A page over the other fills the stage, in front of it.
@@ -1097,7 +1133,7 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 	fade := func(s cstyle) cstyle { s.Opacity = style.Frac(0); s.mark(sa.UOpacity); return s }
 	pages := [2]*routePage{old, pg}
 	switch {
-	case r.Transition == PageMatch && swiped < 0:
+	case kind == PageMatch && swiped < 0:
 		// The page going away fades out under the one coming, whose
 		// elements of a Match come from its own.
 		front(pg)
@@ -1122,7 +1158,7 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 		// How far the page in front and the one under it go, in percent
 		// of their width; out of sight, the one in front fades.
 		far, under, out := float32(100), float32(-30), func(s cstyle) cstyle { return s }
-		if r.Transition == PageSlideFade && swiped <= 0 {
+		if kind == PageSlideFade && swiped <= 0 {
 			// In DIPs, as Android's activities. Its back key comes as a
 			// gesture that never moved: it fades too.
 			side := float32(1)
@@ -1148,16 +1184,12 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 	if pages[0] != nil {
 		e.inertRoots = append(e.inertRoots, old.frame.id)
 	}
-	d := anim.Duration
-	if d <= 0 {
-		d = anim.Spring.SettleTime()
-	}
-	v.settle = e.settleAfter(d+anim.Delay, v.done)
+	v.settle = e.settleAfter(anim.length()+anim.Delay, v.done)
 	v.watch = newFrameLoop(e, func(Frame) bool {
 		if v.settle == nil {
 			return false
 		}
-		if r.Transition == PageNone || e.instant || e.reduceMotion && dir != 0 {
+		if owner.pageTransition() == PageNone || e.instant || e.reduceMotion && dir != 0 {
 			v.done()
 			return false
 		}
@@ -1252,17 +1284,21 @@ func (v *routeView) done() {
 }
 
 // animation returns how pages go in direction dir (0 fading).
-func (r *Router) animation(dir int) Animation {
-	if r.Animation != nil {
-		return *r.Animation
+func (pg *routePage) animation(dir int) Animation {
+	if pg.anim != nil {
+		return *pg.anim
 	}
-	if r.Transition == PageMatch {
+	if a := pg.view.r.Animation; a != nil {
+		return *a
+	}
+	kind := pg.pageTransition()
+	if kind == PageMatch {
 		return Animation{Duration: matchTime, Ease: EaseOut}
 	}
 	if dir == 0 {
 		return Animation{Duration: fadeTime, Ease: EaseOut}
 	}
-	if r.Transition == PageSlideFade {
+	if kind == PageSlideFade {
 		// Material 3's emphasized easing, as Jetpack Compose draws
 		// Android's fast_out_extra_slow_in.
 		return Animation{Duration: slideFadeTime, Ease: CubicBezier(0.2, 0, 0, 1)}

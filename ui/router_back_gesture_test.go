@@ -307,6 +307,9 @@ func TestRouterRandomNavigation(t *testing.T) {
 		page = func(rt *Route) {
 			rt.Title("title of " + rt.Path())
 			rt.KeepAlive(!strings.HasPrefix(rt.Path(), "/drop"))
+			if rnd.Intn(4) == 0 {
+				rt.Transition(PageTransition(rnd.Intn(int(PageSlideFade) + 1)))
+			}
 			OnCleanup(Current().After(1000*time.Hour, func() {}))
 			if rt.Match("/s/{rest...}") || rt.Match("/t/{rest...}") {
 				rt.View(page)
