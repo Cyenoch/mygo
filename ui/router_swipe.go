@@ -92,12 +92,15 @@ func backView(r *Router) (*routeView, *routeEntry) {
 	return v, prev
 }
 
+// Router.View links preview construction only in apps that show a router.
+var startPagePeek func(*routeView, *routeEntry)
+
 // startSwipe starts a gesture going back in the Router the Back key goes
 // back in, if its page slides.
 func (f *fingers) startSwipe() {
 	f.giveUpSwipe()
 	if v, prev := backView(f.backRouter()); v != nil {
-		v.peekStart(prev)
+		startPagePeek(v, prev)
 		f.swipe = v
 	}
 }
@@ -160,6 +163,18 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	// The page beneath takes neither the pointer nor the focus until it
 	// shows. Cache both in temporary layers while the gesture moves them.
 	e.inertRoots = append(e.inertRoots, under.frame.id)
+	// The router still points at the page above. Fill empty views from
+	// the entry beneath it, including any layouts made along the way.
+	for i := 0; i < len(v.r.views); i++ {
+		inner := v.r.views[i]
+		if inner.level <= v.level || inner.pages[inner.shown] != nil || !e.within(inner.box.id, under.frame.id) {
+			continue
+		}
+		if len(prev.pages) >= inner.level && prev.pages[inner.level-1] == inner.parent.page.id {
+			inner.shown = v.r.pageAt(prev, inner.level)
+			inner.make(inner.shown, prev)
+		}
+	}
 	e.setSlideLayer(under.frame.id, true, false)
 	e.setSlideLayer(shown.frame.id, true, false)
 	upper, lower, _ := v.slide()
@@ -288,7 +303,7 @@ func (p *pagePeek) end(reset bool) {
 		e.setSlideLayer(pg.frame.id, false, false)
 		pg.frame.baseStyle(pageStyle())
 		if pg.id != v.shown {
-			pg.frame.Hidden(true)
+			pg.hide()
 		}
 	}
 	if v.stage.Valid() {

@@ -122,8 +122,12 @@ func (st *routerStack) screens() []platform.StackScreen {
 	r.current()
 	screens := make([]platform.StackScreen, 0, r.at+1)
 	for i, en := range r.entries[:r.at+1] {
-		if t := r.titleOf(en); t != "" {
-			en.title = t
+		// A layout can outlive its inner page. Keep the screen's last
+		// title until the page is back.
+		if i == r.at || len(en.pages) > 0 && r.live[en.pages[len(en.pages)-1]] != nil {
+			if t := r.titleOf(en); t != "" {
+				en.title = t
+			}
 		}
 		if en.key == 0 {
 			en.key = nextScreenKey.Add(1)

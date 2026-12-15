@@ -38,6 +38,53 @@ func TestRouterBackPreviewWithoutKeepAlive(t *testing.T) {
 	}
 }
 
+func TestRouterBackPreviewInsideLayout(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		r := NewRouter("/settings/edit")
+		r.Transition = PageSlide
+		r.MaxKeepAlive = limit
+		var editor Element
+		tt := NewTester(func() {
+			r.View(func(rt *Route) {
+				if rt.Match("/settings/{section...}") {
+					rt.View(func(in *Route) {
+						in.KeepAlive(false)
+						editor = Text(in.Path())
+						OnCleanup(Current().After(time.Hour, func() {}))
+					})
+				} else {
+					Text(rt.Path())
+				}
+			})
+		}, 400, 300)
+		r.Push("/about")
+		tt.Advance(slideTime)
+		preview := func() *BackGesture {
+			t.Helper()
+			g := r.BeginBack()
+			g.Update(0.6)
+			tt.Frame()
+			if !tt.HasExactText("/edit") || r.Path() != "/about" {
+				t.Fatalf("limit %d: preview at %s shows %q", limit, r.Path(), tt.Texts())
+			}
+			return g
+		}
+		preview().Cancel()
+		tt.Advance(slideTime)
+		if editor.Valid() || tt.Timers() != 0 {
+			t.Fatalf("limit %d: cancelled with editor mounted %v and %d timers", limit, editor.Valid(), tt.Timers())
+		}
+		g := preview()
+		before := editor
+		g.Finish()
+		tt.Advance(slideTime)
+		if !before.Valid() || r.Path() != "/settings/edit" || !tt.HasExactText("/edit") {
+			t.Errorf("limit %d: lost the previewed editor at %s, showing %q", limit, r.Path(), tt.Texts())
+		}
+		tt.Close()
+	}
+}
+
 // An app's own gesture takes a Router's page back on a desktop, with no
 // fingers: the page before, a parameterized one kept as it was left,
 // shows beneath; Cancel slides the page back and keeps the history, and

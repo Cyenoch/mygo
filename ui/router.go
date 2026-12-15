@@ -791,6 +791,7 @@ func pageStyle() style.Attr {
 func (r *Router) View(fn func(r *Route)) Element {
 	c := cur()
 	linkNavigate, pageHolds = routeLink, routePageHolds
+	startPagePeek = (*routeView).peekStart
 	box := Column().baseStyle(pageStyle())
 	if browserHistory != nil {
 		browserHistory.claim(r, c.e)
