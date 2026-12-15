@@ -175,9 +175,10 @@ type routeEntry struct {
 	// key tells the entry's screen apart in the system's stack, 0 until it
 	// goes onto it, as it asks whether it hides the bar of tabs; title is
 	// the title it last had there, which the stack keeps as its pages go.
-	key      uint64
-	hideTabs bool
-	title    string
+	key        uint64
+	hideTabs   bool
+	preventPop bool
+	title      string
 }
 
 const (
@@ -581,12 +582,16 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 // It has no effect on the first page or on other platforms.
 func (r *Route) PreventPop[V BoolValue](v V) {
 	pg := r.page
-	if pg.preventPop == nil {
-		pg.preventPop = reactive.NewSignal(false).OwnedWrite()
-		r.router.madeSignal().Notify()
-	}
-	bindBool(v, pg.preventPop.Set)
-	reactive.OnCleanup(func() { pg.preventPop.Set(false) })
+	// DynamicOn installs the new binding before disposing the old one.
+	on := reactive.NewSignal(false).OwnedWrite()
+	pg.preventPop = on
+	bindBool(v, on.Set)
+	r.router.madeSignal().Notify()
+	reactive.OnCleanup(func() {
+		if pg.preventPop == on {
+			on.Set(false)
+		}
+	})
 }
 
 // OnPopAttempt calls fn when the user taps the back button while PreventPop
@@ -595,8 +600,14 @@ func (r *Route) PreventPop[V BoolValue](v V) {
 // gets the tap.
 func (r *Route) OnPopAttempt(fn func()) {
 	pg := r.page
+	pg.popHandlerID++
+	id := pg.popHandlerID
 	pg.onPopAttempt = fn
-	reactive.OnCleanup(func() { pg.onPopAttempt = nil })
+	reactive.OnCleanup(func() {
+		if pg.popHandlerID == id {
+			pg.onPopAttempt = nil
+		}
+	})
 }
 
 // Page returns the element holding the page, a column filling the router,
@@ -666,6 +677,7 @@ type routePage struct {
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
 	hideTabs     bool
 	preventPop   *reactive.Signal[bool]
+	popHandlerID uint64
 	onPopAttempt func()
 }
 

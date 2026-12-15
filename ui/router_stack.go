@@ -101,8 +101,11 @@ func (f *fingers) router(v any) {
 		}
 		delete(e.events, platform.SurfaceStackPopped)
 		delete(e.events, platform.SurfaceStackPopAttempt)
+		// Renew the keys for the next mount, keeping each push's HideTabs.
 		for _, en := range r.entries {
-			en.key = 0
+			if en.key != 0 {
+				en.key = nextScreenKey.Add(1)
+			}
 		}
 		if !e.closed && len(st.sent) > 0 {
 			// No screens take the stack away.
@@ -129,11 +132,16 @@ func (st *routerStack) screens() []platform.StackScreen {
 			en.key = nextScreenKey.Add(1)
 			en.hideTabs = r.hidesTabs(en)
 		}
+		// After a remount only the current page is live. Keep the last
+		// protection of pages below it until they are made again.
+		if i == r.at || len(en.pages) > 0 && r.live[en.pages[len(en.pages)-1]] != nil {
+			en.preventPop = i > 0 && r.stackMoves && r.preventingPop(en, (*reactive.Signal[bool]).Get) != nil
+		}
 		// The first screen is the window's own page, which the bar of
 		// tabs belongs to: it does not hide it.
 		screens = append(screens, platform.StackScreen{
 			Key: en.key, Title: en.title, HideTabs: i > 0 && en.hideTabs,
-			PreventPop: i > 0 && r.stackMoves && r.preventingPop(en, (*reactive.Signal[bool]).Get) != nil,
+			PreventPop: i > 0 && r.stackMoves && en.preventPop,
 		})
 	}
 	return screens

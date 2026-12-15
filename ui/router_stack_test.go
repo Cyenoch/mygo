@@ -390,6 +390,64 @@ func TestRouterSystemStackReplacedRouter(t *testing.T) {
 	}
 }
 
+func TestRouterSystemStackDynamicEditor(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	editor := NewSignal(1)
+	var attempted int
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			DynamicOn(editor.Get, func(id int) {
+				rt.PreventPop(true)
+				rt.OnPopAttempt(func() { attempted = id })
+			})
+		})
+	}, 400, 600)
+	r.Push("/edit")
+	tt.Frame()
+	editor.Set(2)
+	tt.Frame()
+	screen := s.last()[1]
+	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: screen.Key})
+	if !screen.PreventPop || attempted != 2 {
+		t.Errorf("after replacing the editor: screen %+v, attempt handled by editor %d", screen, attempted)
+	}
+}
+
+func TestRouterSystemStackRemountOverEditor(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	show := NewSignal(true)
+	tt := phoneTester(s, func() {
+		Show(show, func() {
+			r.View(func(rt *Route) {
+				if rt.Match("/edit") {
+					rt.HideTabs(true)
+					rt.PreventPop(true)
+				}
+			})
+		})
+	}, 400, 600)
+	r.Push("/edit")
+	tt.Frame()
+	r.Push("/picker")
+	tt.Frame()
+	show.Set(false)
+	tt.Frame()
+	show.Set(true)
+	tt.Frame()
+	if sc := s.last()[1]; !sc.HideTabs || !sc.PreventPop {
+		t.Errorf("editor beneath the picker after remount: %+v", sc)
+	}
+	r.Back()
+	tt.Frame()
+	if sc := s.last()[1]; !sc.HideTabs || !sc.PreventPop {
+		t.Errorf("editor after going back: %+v", sc)
+	}
+}
+
 func TestRouterSystemStackPopAttempt(t *testing.T) {
 	s := &stackHost{can: true, moves: true}
 	r := NewRouter("/")
