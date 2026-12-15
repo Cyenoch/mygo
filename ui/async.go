@@ -75,6 +75,9 @@ func (s *AsyncSource[T]) OnRetry(fn func()) {
 	a := s.value
 	if fn != nil && !a.a.Disposed() {
 		a.again = func() {
+			if a.a.Disposed() {
+				return
+			}
 			reactive.Batch(func() {
 				a.a.Retrying()
 				fn()

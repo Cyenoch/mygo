@@ -147,6 +147,27 @@ func TestAsyncSourceRetry(t *testing.T) {
 	}
 }
 
+func TestAsyncSourceRetryFlush(t *testing.T) {
+	var reset func()
+	var seen []string
+	tt := NewTester(func() {
+		name, source := NewAsyncSource[string]()
+		source.Reject(errors.New("offline"))
+		source.OnRetry(func() {
+			source.Resolve("Ada")
+			Flush()
+		})
+		Errored(func(_ error, r func()) { reset = r }, func() {
+			Effect(func() { seen = append(seen, name.Get()) })
+		})
+	}, 200, 200)
+	defer tt.Close()
+	reset()
+	if !slices.Equal(seen, []string{"Ada"}) {
+		t.Fatalf("effect saw %q, want Ada once", seen)
+	}
+}
+
 func TestAsyncSourceDisposed(t *testing.T) {
 	on := NewSignal(true)
 	var name *Async[string]
@@ -156,6 +177,7 @@ func TestAsyncSourceDisposed(t *testing.T) {
 			name, source = NewAsyncSource[string]()
 			source.Resolve("Ada")
 			source.OnRetry(func() { t.Error("retried after disposal") })
+			OnCleanup(func() { Refresh(name) })
 		})
 	}, 200, 200)
 	defer tt.Close()
