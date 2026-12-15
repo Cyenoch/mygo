@@ -29,9 +29,9 @@ type pagePeek struct {
 	// under is the page before, and shown the page the gesture takes
 	// back.
 	under, shown *routePage
-	// loc is the previous location of the page beneath, empty if new.
+	// loc is where the page beneath was before, empty for one just made.
 	loc string
-	// inner records changes to a kept layout for a cancelled gesture.
+	// inner are the pages shown for it in the layouts beneath.
 	inner []innerPeek
 	// side is +1 left to right, -1 right to left, matching v.slide().
 	side float32
@@ -39,9 +39,12 @@ type pagePeek struct {
 	settle func()
 }
 
+// innerPeek is a page shown inside a layout for a gesture, where it was
+// before, empty for one just made, and the page the layout showed.
 type innerPeek struct {
-	page *routePage
-	loc  string // previous location, empty for a page made for the preview
+	page  *routePage
+	loc   string
+	shown uint64
 }
 
 // backRouter returns the Router the Back key goes back in now, nil when
@@ -179,6 +182,10 @@ func (v *routeView) peekStart(prev *routeEntry) {
 			prev.pages[inner.level-1] != inner.parent.page.id || !e.within(inner.box.id, under.frame.id) {
 			continue
 		}
+		if inner.unpeek != nil {
+			// A gesture of its own still sliding back.
+			inner.unpeek(true)
+		}
 		inner.done()
 		target := v.r.pageAt(prev, inner.level)
 		loc := ""
@@ -192,7 +199,10 @@ func (v *routeView) peekStart(prev *routeEntry) {
 			old.frame.Hidden(true)
 		}
 		pg := inner.show(target, prev)
-		p.inner = append(p.inner, innerPeek{pg, loc})
+		// Shown already, it stays as the gesture goes back, whichever
+		// of the views follows the router first.
+		p.inner = append(p.inner, innerPeek{pg, loc, inner.shown})
+		inner.shown = target
 	}
 	e.setSlideLayer(under.frame.id, true, false)
 	e.setSlideLayer(shown.frame.id, true, false)
@@ -308,20 +318,21 @@ func (p *pagePeek) end(reset bool) {
 	for _, child := range slices.Backward(p.inner) {
 		pg := child.page
 		inner := pg.view
-		if !reset {
-			// Let update commit the preview without a second slide.
-			inner.shown = 0
-			continue
+		if reset && inner.pages[inner.shown] == pg && !pg.current() {
+			if child.loc != "" {
+				pg.loc.Set(child.loc)
+			} else if pg.noKeepAlive {
+				inner.drop(pg)
+			}
+			if pg.frame.Valid() {
+				pg.frame.Hidden(true)
+			}
+			inner.shown = child.shown
+			if old := inner.pages[inner.shown]; old != nil {
+				old.frame.Hidden(false)
+			}
 		}
-		if child.loc == "" {
-			inner.drop(pg)
-		} else {
-			pg.loc.Set(child.loc)
-			pg.frame.Hidden(true)
-		}
-		if old := inner.pages[inner.shown]; old != nil {
-			old.frame.Hidden(false)
-		}
+		inner.keep()
 	}
 	e.inertRoots = slices.DeleteFunc(e.inertRoots, func(id nodeID) bool { return id == p.under.frame.id })
 	for _, pg := range [2]*routePage{p.shown, p.under} {
@@ -346,11 +357,10 @@ func (p *pagePeek) end(reset bool) {
 	if v.stage.Valid() {
 		v.stage.baseStyle(pageStyle())
 	}
-	if p.loc == "" {
-		v.drop(p.under)
-	} else {
+	if p.loc != "" {
 		p.under.loc.Set(p.loc)
 	}
+	v.keep()
 	e.wake()
 }
 

@@ -1,6 +1,10 @@
 package ui
 
 import (
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,6 +168,36 @@ func TestRouterBackPreviewAfterJump(t *testing.T) {
 	}
 }
 
+// A gesture given up keeps the page it made as the router keeps any other.
+func TestRouterBackPreviewKeepsPage(t *testing.T) {
+	r := NewRouter("/0")
+	r.Transition = PageSlide
+	made := map[string]int{}
+	tt := NewTester(func() {
+		r.View(func(rt *Route) { made[rt.Path()]++; Text(rt.Path()) })
+	}, 400, 300)
+	defer tt.Close()
+	for i := range 11 {
+		r.Push(fmt.Sprintf("/%d", i+1))
+		tt.Advance(slideTime)
+	}
+	r.Go(-10)
+	tt.Advance(slideTime)
+	for range 3 {
+		g := r.BeginBack()
+		g.Update(0.5)
+		tt.Frame()
+		g.Cancel()
+		tt.Advance(time.Second)
+	}
+	if made["/0"] != 2 {
+		t.Errorf("the page before was made %d times, want 2", made["/0"])
+	}
+	if n := len(r.live); n != 11 {
+		t.Errorf("%d pages are mounted, want 11", n)
+	}
+}
+
 // An app's own gesture takes a Router's page back on a desktop, with no
 // fingers: the page before, a parameterized one kept as it was left,
 // shows beneath; Cancel slides the page back and keeps the history, and
@@ -256,5 +290,88 @@ func TestRouterBeginBack(t *testing.T) {
 	tt.Frame()
 	if r.Path() != "/notes/1" {
 		t.Errorf("less motion, finished: at %s", r.Path())
+	}
+}
+
+// Navigations and gestures at random, through nested layouts, cutting each
+// other short: the page of the entry shown shows alone, a gesture shows the
+// one before, and no more pages stay than the limit, nor any that opted out.
+func TestRouterRandomNavigation(t *testing.T) {
+	paths := []string{"/", "/a", "/a?q=1", "/drop", "/drop/1", "/s/x", "/s/x?q=2", "/s/y", "/s/drop", "/s/t/1", "/s/t/1?q=3", "/s/t/2", "/s/t/drop"}
+	for seed := range int64(300) {
+		rnd := rand.New(rand.NewSource(seed))
+		r := NewRouter("/")
+		r.Transition = PageTransition(rnd.Intn(int(PageSlideFade) + 1))
+		r.MaxKeepAlive = rnd.Intn(5) - 1
+		var page func(rt *Route)
+		page = func(rt *Route) {
+			rt.Title("title of " + rt.Path())
+			rt.KeepAlive(!strings.HasPrefix(rt.Path(), "/drop"))
+			OnCleanup(Current().After(1000*time.Hour, func() {}))
+			if rt.Match("/s/{rest...}") || rt.Match("/t/{rest...}") {
+				rt.View(page)
+				return
+			}
+			Text(func() string { return "at " + rt.page.loc.Get() })
+		}
+		tt := NewTester(func() { r.View(page) }, 400, 300)
+		shows := func() (at []string) {
+			for _, s := range tt.Texts() {
+				if loc, ok := strings.CutPrefix(s, "at "); ok {
+					at = append(at, loc)
+				}
+			}
+			return at
+		}
+		for step := range 60 {
+			switch k := rnd.Intn(10); {
+			case k < 4:
+				r.Push(paths[rnd.Intn(len(paths))])
+			case k < 6:
+				r.Go(rnd.Intn(9) - 5)
+			case k < 7:
+				r.Replace(paths[rnd.Intn(len(paths))])
+			default:
+				g := r.BeginBack()
+				g.Update(rnd.Float32())
+				if tt.Frame(); g != nil && g.moving() && !slices.Contains(shows(), r.entries[r.at-1].loc) {
+					t.Fatalf("seed %d, step %d: going back to %s shows %q", seed, step, r.entries[r.at-1].loc, shows())
+				}
+				switch rnd.Intn(4) {
+				case 0:
+					g.Finish()
+				case 1:
+					r.Go(rnd.Intn(7) - 4)
+				}
+				g.Cancel()
+			}
+			if rnd.Intn(3) > 0 {
+				tt.Advance(time.Duration(rnd.Intn(2)) * 60 * time.Millisecond)
+				continue
+			}
+			tt.Advance(time.Second)
+			if at := shows(); len(at) != 1 || at[0] != r.Location() {
+				t.Fatalf("seed %d, step %d: at %s, showing %q", seed, step, r.Location(), at)
+			}
+			limit, pages := max(r.MaxKeepAlive, 0), 0
+			if r.MaxKeepAlive == 0 {
+				limit = 10
+			}
+			for _, v := range r.views {
+				pages += len(v.pages)
+				if len(v.pages) > limit+1 {
+					t.Fatalf("seed %d, step %d: %d pages besides the one shown, limit %d", seed, step, len(v.pages)-1, limit)
+				}
+				for _, pg := range v.pages {
+					if pg.noKeepAlive && !pg.current() {
+						t.Fatalf("seed %d, step %d: %s stays", seed, step, pg.loc.Peek())
+					}
+				}
+			}
+			if len(r.live) != pages || tt.Timers() != pages {
+				t.Fatalf("seed %d, step %d: %d pages, %d live, %d timers", seed, step, pages, len(r.live), tt.Timers())
+			}
+		}
+		tt.Close()
 	}
 }

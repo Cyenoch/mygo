@@ -76,9 +76,9 @@ type Router struct {
 	HistoryMode HistoryMode
 	BasePath    string
 
-	// MaxKeepAlive limits how many pages each View keeps besides the one
-	// shown. Zero keeps the ten nearest in the history, a positive limit
-	// keeps the most recently shown, and a negative one keeps none.
+	// MaxKeepAlive is how many pages each View keeps besides the one
+	// shown, those nearest it in the history: ten when zero, none when
+	// negative.
 	MaxKeepAlive int
 
 	// SystemStack has phones show the pages as the system's own stack of
@@ -196,7 +196,7 @@ type routeEntry struct {
 	pages []uint64
 	// key tells the entry's screen apart in the system's stack, 0 until it
 	// goes onto it, as it asks whether it hides the bar of tabs; title is
-	// the title it last had there, which the stack keeps as its pages go.
+	// the last title of its innermost page, kept as the page goes.
 	key        uint64
 	hideTabs   bool
 	preventPop bool
@@ -491,11 +491,22 @@ func (r *Router) Title() string {
 // titleOf returns the title of entry e.
 func (r *Router) titleOf(e *routeEntry) string {
 	r.madeSignal().Get()
-	for i := len(e.pages) - 1; i >= 0; i-- {
-		if pg := r.live[e.pages[i]]; pg != nil {
-			if t := pg.title.Get(); t != "" {
-				return t
+	return r.entryTitle(e, (*reactive.Signal[string]).Get)
+}
+
+// entryTitle returns the title of entry e, reading those of its pages with
+// read: the last it had while its innermost page is not made.
+func (r *Router) entryTitle(e *routeEntry, read func(*reactive.Signal[string]) string) string {
+	for i, id := range slices.Backward(e.pages) {
+		pg := r.live[id]
+		if pg == nil {
+			if i == len(e.pages)-1 && e.title != "" {
+				return e.title
 			}
+			continue
+		}
+		if t := read(pg.title); t != "" {
+			return t
 		}
 	}
 	return ""
@@ -771,9 +782,8 @@ type routePage struct {
 	title    *reactive.Signal[string]
 	focus    nodeID
 	focusGen uint32
-	// lastShown is the router revision when the page last showed.
-	lastShown uint64
-	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
+	// hideTabs says the page hides the bar of tabs (Route.HideTabs), and
+	// noKeepAlive that it goes once out of sight (Route.KeepAlive).
 	hideTabs     bool
 	noKeepAlive  bool
 	preventPop   popBindings[*reactive.Signal[bool]]
@@ -914,8 +924,7 @@ func (v *routeView) update() {
 		}
 	}
 	v.shown = id
-	pg.lastShown = r.rev.Peek()
-	v.keep(cur)
+	v.keep()
 	if old == nil {
 		// The first page shows as the view does: the focus is the app's.
 		return
@@ -1233,11 +1242,19 @@ func (v *routeView) tab(pg *routePage, k KeyEvent) bool {
 	return true
 }
 
+// current reports whether the entry shown is the page's. The views follow
+// the router in no set order: going back to a page on its way out, those
+// inside it may show what they should already.
+func (pg *routePage) current() bool {
+	cur := pg.view.r.current()
+	return len(cur.pages) > pg.view.level && cur.pages[pg.view.level] == pg.id
+}
+
 // hide hides the page and drops inner pages that opted out, now that
 // the layout has finished leaving the screen.
 func (pg *routePage) hide() {
 	pg.frame.Hidden(true)
-	if _, layout := pg.view.r.layouts[pg.id]; !layout {
+	if _, layout := pg.view.r.layouts[pg.id]; !layout || pg.current() {
 		return
 	}
 	// Walk from the inside out: dropping a layout removes its views.
@@ -1253,47 +1270,24 @@ func (pg *routePage) hide() {
 	}
 }
 
-// keep drops pages outside the history or the view's limit.
-func (v *routeView) keep(cur *routeEntry) {
+// keep keeps the pages mounted of the entries nearest the one shown, up
+// to the router's limit besides it, and drops the others.
+func (v *routeView) keep() {
 	r := v.r
-	limit := keptPages
-	switch {
-	case r.MaxKeepAlive < 0:
-		limit = 0
-	case r.MaxKeepAlive > 0:
-		// Consider all mounted pages before choosing by recency.
-		limit = len(v.pages) - 1
+	limit := r.MaxKeepAlive
+	if limit == 0 {
+		limit = keptPages
 	}
 	kept := map[uint64]bool{v.shown: true}
-	n := 0
-	for d := 1; n < limit && (r.at-d >= 0 || r.at+d < len(r.entries)); d++ {
+	for d := 0; r.at-d >= 0 || r.at+d < len(r.entries); d++ {
 		for _, i := range [2]int{r.at - d, r.at + d} {
-			if i < 0 || i >= len(r.entries) || n == limit {
+			if i < 0 || i >= len(r.entries) || len(r.entries[i].pages) <= v.level || len(kept) > limit {
 				continue
 			}
-			e := r.entries[i]
-			if len(e.pages) <= v.level || v.level > 0 && e.pages[v.level-1] != cur.pages[v.level-1] {
-				continue
-			}
-			p := e.pages[v.level]
-			if pg := v.pages[p]; pg != nil && pg.noKeepAlive || pg == nil && r.MaxKeepAlive > 0 {
-				continue
-			}
-			if !kept[p] {
-				kept[p] = true
-				n++
+			if pg := v.pages[r.entries[i].pages[v.level]]; pg != nil && !pg.noKeepAlive {
+				kept[pg.id] = true
 			}
 		}
-	}
-	for r.MaxKeepAlive > 0 && n > r.MaxKeepAlive {
-		var oldest *routePage
-		for id := range kept {
-			if pg := v.pages[id]; id != v.shown && (oldest == nil || pg.lastShown < oldest.lastShown) {
-				oldest = pg
-			}
-		}
-		delete(kept, oldest.id)
-		n--
 	}
 	for id, pg := range v.pages {
 		if kept[id] {
@@ -1310,6 +1304,14 @@ func (v *routeView) keep(cur *routeEntry) {
 
 // drop removes a page and what it made.
 func (v *routeView) drop(pg *routePage) {
+	for _, e := range v.r.entries {
+		// Its entries keep its title, for the menus and the stack.
+		if n := len(e.pages); n > 0 && e.pages[n-1] == pg.id {
+			if t := v.r.peekTitle(e); t != "" {
+				e.title = t
+			}
+		}
+	}
 	pg.owner.Dispose()
 	if pg.frame.Valid() {
 		e := v.c.e
@@ -1421,12 +1423,5 @@ func historyButton(c *Context, r *Router, d int) Element {
 // peekTitle returns the title of entry e, as titleOf does, following
 // nothing.
 func (r *Router) peekTitle(e *routeEntry) string {
-	for i := len(e.pages) - 1; i >= 0; i-- {
-		if pg := r.live[e.pages[i]]; pg != nil {
-			if t := pg.title.Peek(); t != "" {
-				return t
-			}
-		}
-	}
-	return ""
+	return r.entryTitle(e, (*reactive.Signal[string]).Peek)
 }

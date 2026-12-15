@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"testing"
@@ -363,35 +364,69 @@ func TestRouterKeepsPages(t *testing.T) {
 	}
 }
 
+// MaxKeepAlive keeps the pages nearest the one shown among those mounted,
+// before it first.
 func TestRouterMaxKeepAlive(t *testing.T) {
 	r := NewRouter("/a")
 	r.Transition = PageNone
 	r.MaxKeepAlive = 2
-	var made, dropped []string
+	made := map[string]int{}
 	tt := NewTester(func() {
 		r.View(func(rt *Route) {
 			p := rt.Path()
-			made = append(made, p)
-			OnCleanup(func() { dropped = append(dropped, p) })
+			made[p]++
+			OnCleanup(func() { delete(made, p) })
 			Text(p)
 		})
 	}, 400, 300)
 	defer tt.Close()
+	check := func(want ...string) {
+		t.Helper()
+		tt.Frame()
+		if got := slices.Sorted(maps.Keys(made)); !slices.Equal(got, want) {
+			t.Errorf("at %s, %q are mounted, want %q", r.Path(), got, want)
+		}
+	}
 	r.Push("/b")
 	r.Push("/c")
-	r.Go(-2)
-	r.Go(2)
+	check("/a", "/b", "/c")
 	r.Push("/d")
-	tt.Frame()
-	// The jump used /a more recently than /b, though /b is nearer.
-	if !slices.Equal(dropped, []string{"/b"}) || !tt.HasText("/d") {
-		t.Fatalf("dropped %q, showing %q", dropped, tt.Texts())
-	}
-	r.Back()
+	check("/b", "/c", "/d")
+	// Nothing is made ahead: /a, not mounted, takes no room from /d.
 	r.Go(-2)
-	tt.Frame()
-	if len(made) != 4 || !tt.HasText("/a") {
-		t.Errorf("back to /a: made %q, showing %q", made, tt.Texts())
+	check("/b", "/c", "/d")
+	r.Back()
+	check("/a", "/b", "/c")
+	r.MaxKeepAlive = -1
+	r.Forward()
+	check("/b")
+}
+
+// Pages that opted out are not kept, so they take no room from those that are.
+func TestRouterKeepAliveTakesNoRoom(t *testing.T) {
+	for _, limit := range []int{0, 2} {
+		r := NewRouter("/")
+		r.Transition = PageNone
+		r.MaxKeepAlive = limit
+		var home Element
+		tt := NewTester(func() {
+			r.View(func(rt *Route) {
+				if rt.Match("/") {
+					home = rt.Page()
+				} else {
+					rt.KeepAlive(false)
+				}
+				Text(rt.Path())
+			})
+		}, 400, 300)
+		for i := range 12 {
+			r.Push(fmt.Sprintf("/edit/%d", i))
+			tt.Frame()
+		}
+		if !home.Valid() {
+			t.Errorf("limit %d: pages that opted out pushed home out", limit)
+		}
+		tt.Close()
 	}
 }
 
@@ -689,5 +724,32 @@ func TestRouterHiddenPagesWait(t *testing.T) {
 			t.Errorf("transition %v: back, the text is at %v (%v)", tr, rect, ok)
 		}
 		tt.Close()
+	}
+}
+
+// The Back button's menu names the pages that went by their titles.
+func TestRouterMenuTitlesOfDroppedPages(t *testing.T) {
+	r := NewRouter("/settings/a")
+	r.Transition = PageNone
+	r.MaxKeepAlive = -1
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/settings/{section...}") {
+				rt.Title("Settings")
+				rt.View(func(in *Route) { in.Title("Section " + in.Path()) })
+				return
+			}
+			rt.Title("Page " + rt.Path())
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/settings/b")
+	r.Push("/x")
+	r.Push("/y")
+	tt.Frame()
+	for i, want := range []string{"Section /a", "Section /b", "Page /x", "Page /y"} {
+		if got := r.peekTitle(r.entries[i]); got != want {
+			t.Errorf("entry %d is %q, want %q", i, got, want)
+		}
 	}
 }
