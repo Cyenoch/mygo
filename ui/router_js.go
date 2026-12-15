@@ -39,9 +39,11 @@ type tabHistory struct {
 	later func(fn func())
 	// popping tells that the router follows the browser (popped).
 	popping bool
-	// cap is the browser history limit, learned once an entry is evicted.
-	cap      int
-	popstate js.Func
+	// cap is the browser history limit, learned when pushState stops
+	// growing it; mayHaveForward notes unvisited entries from before claim.
+	cap            int
+	mayHaveForward bool
+	popstate       js.Func
 }
 
 // stateKey is the property of history.state holding an entry's number.
@@ -116,6 +118,7 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 	// router's opening entry there before BeforeNavigate may redirect.
 	n, _ := entryNumber(state)
 	h.at, h.last, h.going = n, n, false
+	h.cap, h.mayHaveForward = 0, js.Global().Get("history").Get("length").Int() > 1
 	r.base = max(0, n-r.at)
 	if loc := r.firstLocation(js.Global().Get("location"), state); loc != "" {
 		h.popping = true
@@ -153,12 +156,17 @@ func (h *tabHistory) sync() {
 		}
 		for i := start; i < end; i++ {
 			e := r.entries[i]
-			if e.inTab {
+			n := r.base + i
+			if e.inTab || h.cap > 0 && i < r.at && r.entries[r.at].inTab && n < h.last-js.Global().Get("history").Get("length").Int()+1 {
 				continue
 			}
-			n, final := r.base+i, i == len(r.entries)-1
+			final := i == len(r.entries)-1
 			// The browser's entries after the router's last go as it is pushed.
-			if h.last >= n && (i == start || h.at != n-1 && (!final || h.last == n)) {
+			if i == start && n > h.last+1 {
+				if !h.reanchor(n, e.loc) {
+					return
+				}
+			} else if h.last >= n && (i == start || h.at != n-1 && (!final || h.last == n)) {
 				if !h.goTo(n) {
 					return
 				}
@@ -175,12 +183,35 @@ func (h *tabHistory) sync() {
 		if !h.goTo(r.base + r.at) {
 			return
 		}
-		// goTo may re-anchor an evicted entry and drop those after it;
-		// loop once to push the forward entries that still fit.
-		if h.cap == 0 || !slices.ContainsFunc(r.entries[r.at+1:end], func(e *routeEntry) bool { return !e.inTab }) {
+		// goTo may re-anchor an evicted entry and drop those after it, or
+		// write may clear a stale cap; loop once to push fitting forward entries.
+		if h.cap > 0 {
+			end = min(len(r.entries), max(0, r.at-h.cap+1)+h.cap)
+		} else {
+			end = len(r.entries)
+		}
+		if !slices.ContainsFunc(r.entries[r.at+1:end], func(e *routeEntry) bool { return !e.inTab }) {
 			return
 		}
 	}
+}
+
+// reanchor moves to the browser's oldest entry before replacing it with n,
+// clearing prior inTab marks and dropping everything after n.
+func (h *tabHistory) reanchor(n int, loc string) bool {
+	history := js.Global().Get("history")
+	oldest := h.last - history.Get("length").Int() + 1
+	if h.at > oldest {
+		h.going, h.to = true, oldest
+		history.Call("go", oldest-h.at)
+		return false
+	}
+	for _, prev := range h.r.entries[:min(max(0, n-h.r.base), len(h.r.entries))] {
+		prev.inTab = false
+	}
+	h.write("replaceState", n, loc)
+	h.drop(n + 1)
+	return true
 }
 
 // goTo takes the browser to entry n and reports whether it is there
@@ -194,16 +225,10 @@ func (h *tabHistory) goTo(n int) bool {
 		// Browsers keep fewer entries than a router (50, in Chrome), and
 		// go nowhere past their first: move to the oldest entry first so
 		// replacing it leaves nothing stale behind it.
-		h.cap = max(h.cap, length)
-		oldest := h.last - length + 1
-		if h.at > oldest {
-			h.going, h.to = true, oldest
-			history.Call("go", oldest-h.at)
-			return false
+		if h.cap == 0 && h.at == h.last && !h.mayHaveForward {
+			h.cap = length
 		}
-		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
-		h.drop(n + 1)
-		return true
+		return h.reanchor(n, h.r.entries[n-h.r.base].loc)
 	}
 	h.going, h.to = true, n
 	history.Call("go", n-h.at)
@@ -213,8 +238,26 @@ func (h *tabHistory) goTo(n int) bool {
 // write records entry n, of location loc, in the browser's current one
 // (replaceState) or a new one (pushState).
 func (h *tabHistory) write(method string, n int, loc string) {
-	js.Global().Get("history").Call(method, map[string]any{stateKey: n}, "", h.r.browserURLFor(loc))
+	history := js.Global().Get("history")
+	before, atEnd := 0, h.at == h.last
+	if method == "pushState" {
+		before = history.Get("length").Int()
+	}
+	history.Call(method, map[string]any{stateKey: n}, "", h.r.browserURLFor(loc))
 	h.at, h.last = n, max(h.last, n)
+	if method == "pushState" {
+		after := history.Get("length").Int()
+		if h.cap > 0 && after > h.cap {
+			h.cap = 0
+		}
+		if atEnd && !h.mayHaveForward && after == before && after > 0 {
+			h.cap = after
+			if evict := n - after - h.r.base; evict >= 0 && evict < len(h.r.entries) {
+				h.r.entries[evict].inTab = false
+			}
+		}
+		h.mayHaveForward = false
+	}
 }
 
 // drop notes that the browser forgot its entries from the n-th on.
