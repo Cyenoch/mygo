@@ -93,6 +93,8 @@ func (app *notesApp) sidebar() {
 
 设置了 `Router.Animation` 时，它决定页面如何移动：默认情况下，滑动时在 250 ms 内缓出，淡入时为 150 ms，相互淡化时为 300 ms；`ui.PageSlideFade` 与 Android 一样，在 Material 的强调曲线上用 450 ms。桌面要求减少动效时，页面只淡入淡出；`c.DisableAnimations()` 让下一个页面立即显示。页面离开期间，它不接收单击和焦点。在测试中，在新页面中单击之前，先把时钟推进到过渡之后（`tt.Advance(time.Second)`），或者使用 `PageNone`。
 
+在 `Router.View` 中，调用 `r.Transition(ui.PageSlide)` 或 `r.Animation(ui.Snappy)` 可以为单个页面覆盖路由器的过渡或动画设置。未设置的项沿用路由器的设置。`Push`、`Forward` 和 `Replace` 使用进入页面的过渡和动画，后退时使用离开页面的过渡和动画。调用 `r.Transition(ui.PageAuto)` 让路由器根据路径选择过渡，调用 `r.Transition(ui.PageNone)` 则让页面在前进和后退时都立即切换。
+
 ## 浏览器历史记录
 
 在浏览器中，窗口挂载的第一个路由器会跟随标签页的历史记录。后退、前进和重新加载都会打开 URL 指向的页面。默认使用 URL 片段（`ui.HistoryHash`，如 `#/notes/42`）。在 `View` 前把 `HistoryMode` 设为 `ui.HistoryMemory`，就可以把标签页的历史记录留给其他路由器。
