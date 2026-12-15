@@ -110,7 +110,7 @@ func TestRouterBasePath(t *testing.T) {
 }
 
 // After a reload at entry 2 the router has no record of entries 0 and 1.
-func TestRouterBackPastReload(t *testing.T) {
+func TestRouterBrowserBackPastReload(t *testing.T) {
 	r := NewRouter("/detail")
 	r.base = 2
 	r.Transition = PageSlide
