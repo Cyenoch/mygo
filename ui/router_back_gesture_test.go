@@ -85,6 +85,74 @@ func TestRouterBackPreviewInsideLayout(t *testing.T) {
 	}
 }
 
+func TestRouterBackPreviewAfterJump(t *testing.T) {
+	for _, optOut := range []string{"/a", "/b"} {
+		t.Run("drop"+optOut, func(t *testing.T) {
+			r := NewRouter("/settings/a")
+			r.Transition = PageSlide
+			var b Element
+			tt := NewTester(func() {
+				r.View(func(rt *Route) {
+					if !rt.Match("/settings/{section...}") {
+						Text(rt.Path())
+						return
+					}
+					rt.View(func(in *Route) {
+						in.KeepAlive(in.Path() != optOut)
+						if in.Match("/b") {
+							b = in.Page()
+							OnCleanup(Current().After(time.Hour, func() {}))
+						}
+						Text(in.Path())
+					})
+				})
+			}, 400, 300)
+			defer tt.Close()
+			r.Push("/settings/b")
+			tt.Advance(slideTime)
+			original := b
+			r.Push("/about")
+			tt.Advance(slideTime)
+			// The layout last showed /a, but Back goes to /b.
+			r.Go(-2)
+			tt.Advance(slideTime)
+			r.Go(2)
+			tt.Advance(slideTime)
+			preview := func() *BackGesture {
+				t.Helper()
+				g := r.BeginBack()
+				g.Update(0.6)
+				tt.Frame()
+				if !tt.HasExactText("/b") || tt.HasExactText("/a") || tt.Timers() != 1 {
+					t.Fatalf("preview shows %q with %d timers", tt.Texts(), tt.Timers())
+				}
+				if optOut == "/a" && b != original {
+					t.Fatal("the preview replaced the cached page")
+				}
+				return g
+			}
+			preview().Cancel()
+			tt.Advance(slideTime)
+			if b.Valid() != (optOut == "/a") || r.Path() != "/about" {
+				t.Fatalf("cancelled at %s with /b mounted %v", r.Path(), b.Valid())
+			}
+			g := preview()
+			before := b
+			g.Finish()
+			tt.Advance(slideTime)
+			if !before.Valid() || !tt.HasExactText("/b") || tt.Timers() != 1 {
+				t.Fatalf("finished on %q with %d timers", tt.Texts(), tt.Timers())
+			}
+			r.MaxKeepAlive = -1
+			r.Forward()
+			tt.Advance(slideTime)
+			if before.Valid() || tt.Timers() != 0 {
+				t.Errorf("after eviction: /b mounted %v, %d timers", before.Valid(), tt.Timers())
+			}
+		})
+	}
+}
+
 // An app's own gesture takes a Router's page back on a desktop, with no
 // fingers: the page before, a parameterized one kept as it was left,
 // shows beneath; Cancel slides the page back and keeps the history, and

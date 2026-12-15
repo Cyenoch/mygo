@@ -27,12 +27,19 @@ type pagePeek struct {
 	// under is the page before, and shown the page the gesture takes
 	// back.
 	under, shown *routePage
-	// fresh says the gesture made the page beneath it for the preview.
-	fresh bool
+	// loc is the previous location of the page beneath, empty if new.
+	loc string
+	// inner records changes to a kept layout for a cancelled gesture.
+	inner []innerPeek
 	// side is +1 left to right, -1 right to left, matching v.slide().
 	side float32
 	// settle cancels the slide back of a gesture given up.
 	settle func()
+}
+
+type innerPeek struct {
+	page *routePage
+	loc  string // previous location, empty for a page made for the preview
 }
 
 // backRouter returns the Router the Back key goes back in now, nil when
@@ -149,31 +156,41 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	v.done()
 	e := v.c.e
 	id := v.r.pageAt(prev, v.level)
-	under := v.pages[id]
-	fresh := under == nil
-	if fresh {
-		under = v.make(id, prev)
-	} else {
-		under.frame.Hidden(false)
+	loc := ""
+	if pg := v.pages[id]; pg != nil {
+		loc = pg.loc.Peek()
 	}
+	under := v.show(id, prev)
 	shown := v.pages[v.shown]
+	p := &pagePeek{v: v, under: under, shown: shown, loc: loc}
 	// The page shown in front, over the one before.
 	e.unlink(shown.frame.id)
 	e.insert(v.stage.id, shown.frame.id, 0)
 	// The page beneath takes neither the pointer nor the focus until it
 	// shows. Cache both in temporary layers while the gesture moves them.
 	e.inertRoots = append(e.inertRoots, under.frame.id)
-	// The router still points at the page above. Fill empty views from
-	// the entry beneath it, including any layouts made along the way.
+	// After a jump the layout may have last shown a different child.
+	// Follow the previous entry, including layouts made along the way.
 	for i := 0; i < len(v.r.views); i++ {
 		inner := v.r.views[i]
-		if inner.level <= v.level || inner.pages[inner.shown] != nil || !e.within(inner.box.id, under.frame.id) {
+		if inner.level <= v.level || len(prev.pages) < inner.level ||
+			prev.pages[inner.level-1] != inner.parent.page.id || !e.within(inner.box.id, under.frame.id) {
 			continue
 		}
-		if len(prev.pages) >= inner.level && prev.pages[inner.level-1] == inner.parent.page.id {
-			inner.shown = v.r.pageAt(prev, inner.level)
-			inner.make(inner.shown, prev)
+		inner.done()
+		target := v.r.pageAt(prev, inner.level)
+		loc := ""
+		if pg := inner.pages[target]; pg != nil {
+			loc = pg.loc.Peek()
+			if target == inner.shown && loc == prev.loc {
+				continue
+			}
 		}
+		if old := inner.pages[inner.shown]; old != nil && old.id != target {
+			old.frame.Hidden(true)
+		}
+		pg := inner.show(target, prev)
+		p.inner = append(p.inner, innerPeek{pg, loc})
 	}
 	e.setSlideLayer(under.frame.id, true, false)
 	e.setSlideLayer(shown.frame.id, true, false)
@@ -188,7 +205,7 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	shown.frame.baseResolved(&upper)
 	v.still(under)
 	under.frame.baseResolved(&lower)
-	p := &pagePeek{v: v, under: under, shown: shown, fresh: fresh, side: side}
+	p.side = side
 	v.peek, v.peekX, v.unpeek = p, 0, p.end
 	v.peekAt(0)
 }
@@ -267,7 +284,7 @@ func (v *routeView) peekGiveUp() {
 	p.settle = e.settleAfter(d+anim.Delay, func() {
 		p.settle = nil
 		if v.peek == p {
-			p.end(true)
+			v.unpeek(true)
 		}
 	})
 	e.wake()
@@ -285,6 +302,24 @@ func (p *pagePeek) end(reset bool) {
 	}
 	if v.peek == p {
 		v.peek, v.peekX, v.unpeek = nil, 0, nil
+	}
+	for _, child := range slices.Backward(p.inner) {
+		pg := child.page
+		inner := pg.view
+		if !reset {
+			// Let update commit the preview without a second slide.
+			inner.shown = 0
+			continue
+		}
+		if child.loc == "" {
+			inner.drop(pg)
+		} else {
+			pg.loc.Set(child.loc)
+			pg.frame.Hidden(true)
+		}
+		if old := inner.pages[inner.shown]; old != nil {
+			old.frame.Hidden(false)
+		}
 	}
 	e.inertRoots = slices.DeleteFunc(e.inertRoots, func(id nodeID) bool { return id == p.under.frame.id })
 	for _, pg := range [2]*routePage{p.shown, p.under} {
@@ -309,8 +344,10 @@ func (p *pagePeek) end(reset bool) {
 	if v.stage.Valid() {
 		v.stage.baseStyle(pageStyle())
 	}
-	if p.fresh {
+	if p.loc == "" {
 		v.drop(p.under)
+	} else {
+		p.under.loc.Set(p.loc)
 	}
 	e.wake()
 }

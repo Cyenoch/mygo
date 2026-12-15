@@ -902,13 +902,7 @@ func (v *routeView) update() {
 	if old != nil {
 		from = old.loc.Peek()
 	}
-	pg := v.pages[id]
-	if pg == nil {
-		pg = v.make(id, cur)
-	} else {
-		pg.loc.Set(cur.loc)
-		pg.frame.Hidden(false)
-	}
+	pg := v.show(id, cur)
 	if old != nil && !v.transition(old, pg, from, cur.loc, swiped) {
 		old.hide()
 		if swiped >= 0 {
@@ -943,6 +937,16 @@ func (v *routeView) update() {
 	default:
 		e.setFocus(pg.el.id, false)
 	}
+}
+
+// show reuses the page of an entry or makes it on its first visit.
+func (v *routeView) show(id uint64, cur *routeEntry) *routePage {
+	if pg := v.pages[id]; pg != nil {
+		pg.loc.Set(cur.loc)
+		pg.frame.Hidden(false)
+		return pg
+	}
+	return v.make(id, cur)
 }
 
 // make makes the page id, showing entry cur.
