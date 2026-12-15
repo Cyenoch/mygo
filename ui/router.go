@@ -581,17 +581,12 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 // back button calls OnPopAttempt. The router can still go Back itself.
 // It has no effect on the first page or on other platforms.
 func (r *Route) PreventPop[V BoolValue](v V) {
-	pg := r.page
-	// DynamicOn installs the new binding before disposing the old one.
 	on := reactive.NewSignal(false).OwnedWrite()
-	pg.preventPop = on
 	bindBool(v, on.Set)
-	r.router.madeSignal().Notify()
-	reactive.OnCleanup(func() {
-		if pg.preventPop == on {
-			on.Set(false)
-		}
-	})
+	made := r.router.madeSignal()
+	reactive.OnCleanup(made.Notify)
+	r.page.preventPop.add(on)
+	made.Notify()
 }
 
 // OnPopAttempt calls fn when the user taps the back button while PreventPop
@@ -599,15 +594,26 @@ func (r *Route) PreventPop[V BoolValue](v V) {
 // if the user agrees. In a layout the innermost page preventing the pop
 // gets the tap.
 func (r *Route) OnPopAttempt(fn func()) {
-	pg := r.page
-	pg.popHandlerID++
-	id := pg.popHandlerID
-	pg.onPopAttempt = fn
+	r.page.onPopAttempt.add(fn)
+}
+
+// Dynamic builds a replacement before disposing either it or the old view.
+// The most recent binding whose owner is still live wins.
+type popBindings[T any] []*T
+
+func (b *popBindings[T]) add(v T) {
+	*b = append(*b, &v)
 	reactive.OnCleanup(func() {
-		if pg.popHandlerID == id {
-			pg.onPopAttempt = nil
-		}
+		i := slices.Index(*b, &v)
+		*b = slices.Delete(*b, i, i+1)
 	})
+}
+
+func (b popBindings[T]) current() (v T) {
+	if len(b) > 0 {
+		return *b[len(b)-1]
+	}
+	return v
 }
 
 // Page returns the element holding the page, a column filling the router,
@@ -676,9 +682,8 @@ type routePage struct {
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
 	hideTabs     bool
-	preventPop   *reactive.Signal[bool]
-	popHandlerID uint64
-	onPopAttempt func()
+	preventPop   popBindings[*reactive.Signal[bool]]
+	onPopAttempt popBindings[func()]
 }
 
 // pageStyle returns the style of the element holding a page.

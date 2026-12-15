@@ -362,6 +362,32 @@ func TestRouterSystemStackDropProtectedView(t *testing.T) {
 	}
 }
 
+func TestRouterSystemStackBackgroundLayout(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	show, dirty := NewSignal(true), NewSignal(false)
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit/{rest...}") {
+				rt.PreventPop(dirty)
+				Show(show, func() { rt.View(func(*Route) { Text("Note") }) })
+			}
+		})
+	}, 400, 600)
+	r.Push("/edit/note")
+	tt.Frame()
+	r.Push("/picker")
+	tt.Frame()
+	show.Set(false)
+	tt.Frame()
+	dirty.Set(true)
+	tt.Frame()
+	if got := s.last(); !got[1].PreventPop || got[2].PreventPop {
+		t.Errorf("dirty layout beneath the picker: %+v", got)
+	}
+}
+
 func TestRouterSystemStackReplacedRouter(t *testing.T) {
 	s := &stackHost{can: true, moves: true}
 	first := NewSignal(true)
@@ -412,6 +438,48 @@ func TestRouterSystemStackDynamicEditor(t *testing.T) {
 	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: screen.Key})
 	if !screen.PreventPop || attempted != 2 {
 		t.Errorf("after replacing the editor: screen %+v, attempt handled by editor %d", screen, attempted)
+	}
+}
+
+func TestRouterSystemStackPendingEditor(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	f := newFetcher()
+	editor := NewSignal(1)
+	var attempted int
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if !rt.Match("/edit") {
+				return
+			}
+			name := NewAsync(nil, f.fetch)
+			Dynamic(func() {
+				id := editor.Get()
+				rt.PreventPop(true)
+				rt.OnPopAttempt(func() { attempted = id })
+				if id == 2 {
+					Text(name.Get())
+				} else {
+					Text("First")
+				}
+			})
+		})
+	}, 400, 600)
+	defer tt.Close()
+	r.Push("/edit")
+	tt.Frame()
+	editor.Set(2)
+	tt.Frame()
+	tap := platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: s.last()[1].Key}
+	tt.send(tap)
+	if !tt.HasText("First") || !s.last()[1].PreventPop || attempted != 1 {
+		t.Errorf("pending replacement: %q, stack %+v, attempt handled by %d", tt.Texts(), s.last(), attempted)
+	}
+	land(t, tt, f.next(t), fetchReply{v: "Second"})
+	tt.send(tap)
+	if !tt.HasText("Second") || attempted != 2 {
+		t.Errorf("loaded replacement: %q, attempt handled by %d", tt.Texts(), attempted)
 	}
 }
 

@@ -81,8 +81,10 @@ func (f *fingers) router(v any) {
 		// A second tap can reach us after the first took the page away.
 		if !st.gone && r.at > 0 && r.current().key == ev.ID {
 			e.handle(func() {
-				if pg := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil && pg.onPopAttempt != nil {
-					pg.onPopAttempt()
+				if pg, _ := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil {
+					if fn := pg.onPopAttempt.current(); fn != nil {
+						fn()
+					}
 				}
 			})
 		}
@@ -132,10 +134,11 @@ func (st *routerStack) screens() []platform.StackScreen {
 			en.key = nextScreenKey.Add(1)
 			en.hideTabs = r.hidesTabs(en)
 		}
-		// After a remount only the current page is live. Keep the last
-		// protection of pages below it until they are made again.
-		if i == r.at || len(en.pages) > 0 && r.live[en.pages[len(en.pages)-1]] != nil {
-			en.preventPop = i > 0 && r.stackMoves && r.preventingPop(en, (*reactive.Signal[bool]).Get) != nil
+		// Keep the last protection of an unmounted entry until a page is live again.
+		if i > 0 && r.stackMoves {
+			if pg, live := r.preventingPop(en, (*reactive.Signal[bool]).Get); live {
+				en.preventPop = pg != nil
+			}
 		}
 		// The first screen is the window's own page, which the bar of
 		// tabs belongs to: it does not hide it.
@@ -147,14 +150,19 @@ func (st *routerStack) screens() []platform.StackScreen {
 	return screens
 }
 
-// preventingPop returns the innermost page that prevents a pop of e.
-func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) *routePage {
+// preventingPop returns the innermost page that prevents a pop of e and
+// whether any page of e is live.
+func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) (*routePage, bool) {
+	live := false
 	for _, id := range slices.Backward(e.pages) {
-		if pg := r.live[id]; pg != nil && pg.preventPop != nil && read(pg.preventPop) {
-			return pg
+		if pg := r.live[id]; pg != nil {
+			live = true
+			if on := pg.preventPop.current(); on != nil && read(on) {
+				return pg, true
+			}
 		}
 	}
-	return nil
+	return nil, live
 }
 
 // hidesTabs reports whether a page of entry e hides the bar of tabs
