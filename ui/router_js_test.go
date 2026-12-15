@@ -259,6 +259,10 @@ func (fb *fakeBrowser) visit(h *tabHistory, d int) {
 func (fb *fakeBrowser) typed(h *tabHistory, loc string) {
 	u := normalizeFakeURL(h.r.browserURLFor(loc), fb.entries[fb.at].url)
 	fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: js.Null(), url: u})
+	if fb.max > 0 && len(fb.entries) > fb.max {
+		fb.entries = fb.entries[1:]
+		fb.at--
+	}
 	js.Global().Get("history").Set("length", len(fb.entries))
 	fb.goTo(h, 1)
 }
@@ -301,11 +305,10 @@ func (fb *fakeBrowser) reload(h *tabHistory) *Router {
 	n, _ := entryNumber(state)
 	r.base = max(0, n-r.at)
 	*h = tabHistory{
-		r:              r,
-		at:             n,
-		last:           n,
-		later:          h.later,
-		mayHaveForward: js.Global().Get("history").Get("length").Int() > 1,
+		r:     r,
+		at:    n,
+		last:  n,
+		later: h.later,
 	}
 	h.sync()
 	return r
@@ -643,7 +646,7 @@ func TestRouterJSHistoryMemory(t *testing.T) {
 	}
 }
 
-// A browser keeping fewer entries than the router stays where it is.
+// A browser set to keep fewer entries than the router shows its page still.
 func TestRouterJSShortHistory(t *testing.T) {
 	fb, r, h := routerInBrowser(t, "/a")
 	fb.max = 5
@@ -660,235 +663,65 @@ func TestRouterJSShortHistory(t *testing.T) {
 	if got := r.browserLocation(js.Global().Get("location")); got != "/x" {
 		t.Fatalf("browser at %s", got)
 	}
+}
 
-	// Step-by-step Back across an evicted slot with full forward history still
-	// re-anchors cleanly and allows continued Forward, Back, and Push.
-	fb50, r50, h50 := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-	fb50.max = 50
-	for i := 1; i <= 50; i++ {
-		r50.Push(fmt.Sprintf("/%d", i))
+// The router keeps no page a browser of 50 entries forgot: the tab's
+// buttons go through the router's pages, in their order, after any number.
+func TestRouterJSFullHistory(t *testing.T) {
+	fb, r, h := routerInBrowserMode(t, HistoryPath, "/app", "/0")
+	fb.max = 50
+	for i := 1; i <= 60; i++ {
+		r.Push(fmt.Sprintf("/%d", i))
 	}
-	r50.BeforeNavigate = func(NavigationEvent) bool { return true }
-	for range 50 {
-		r50.Back()
-		fb50.settle(h50)
+	inStep(t, fb, r, h)
+	// A location typed and refused takes an entry the router doesn't have.
+	r.BeforeNavigate = func(NavigationEvent) bool { return false }
+	fb.typed(h, "/typed")
+	fb.settle(h)
+	inStep(t, fb, r, h)
+	r.BeforeNavigate = nil
+	r.Go(-100)
+	fb.settle(h)
+	inStep(t, fb, r, h)
+	first := 60 - maxHistory + 1
+	if want := fmt.Sprintf("/%d", first); r.Location() != want {
+		t.Fatalf("first page %s, want %s", r.Location(), want)
 	}
-	if r50.Location() != "/0" || r50.browserLocation(js.Global().Get("location")) != "/0" || h50.going {
-		t.Fatalf("after 50 backs: router=%s browser=%s going=%v target=%d",
-			r50.Location(), fb50.entries[fb50.at].url, h50.going, h50.to)
+	fb.visit(h, 1)
+	inStep(t, fb, r, h)
+	if want := fmt.Sprintf("/%d", first+1); r.Location() != want {
+		t.Fatalf("after the browser's forward: %s, want %s", r.Location(), want)
 	}
-	r50.Forward()
-	fb50.settle(h50)
-	r50.Forward()
-	fb50.settle(h50)
-	if r50.Location() != "/2" || r50.browserLocation(js.Global().Get("location")) != "/2" {
-		t.Fatalf("forward after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
-	}
-	r50.Back()
-	fb50.settle(h50)
-	r50.Back()
-	fb50.settle(h50)
-	if r50.Location() != "/0" || r50.browserLocation(js.Global().Get("location")) != "/0" {
-		t.Fatalf("back again after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
-	}
-	r50.Push("/end")
-	fb50.settle(h50)
-	inStep(t, fb50, r50, h50)
-	if r50.Location() != "/end" || fb50.entries[fb50.at].url != "/app/end" {
-		t.Fatalf("push after eviction: router=%s browser=%s", r50.Location(), fb50.entries[fb50.at].url)
-	}
-
-	// Browser Forward after eviction goes to /1 (not /2), and vetoing returns
-	// to index 0 (/0), leaving Push("/finish") intact.
-	for _, allow := range []bool{true, false} {
-		fbF, rF, hF := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-		fbF.max = 50
-		for i := 1; i <= 50; i++ {
-			rF.Push(fmt.Sprintf("/%d", i))
-		}
-		for range 50 {
-			rF.Back()
-			fbF.settle(hF)
-		}
-		var gotEv []NavigationEvent
-		rF.BeforeNavigate = func(ev NavigationEvent) bool {
-			gotEv = append(gotEv, ev)
-			return allow
-		}
-		fbF.visit(hF, 1)
-		if !slices.Equal(gotEv, []NavigationEvent{{"/0", "/1", NavigateForward}}) {
-			t.Fatalf("allow=%v forward guard events: %+v", allow, gotEv)
-		}
-		wantLoc, wantIdx := "/0", 0
-		if allow {
-			wantLoc, wantIdx = "/1", 1
-		}
-		if hF.going || rF.Location() != wantLoc || fbF.at != wantIdx || rF.browserLocation(js.Global().Get("location")) != wantLoc {
-			t.Fatalf("allow=%v after forward: idx=%d loc=%q browser=%q going=%v", allow, fbF.at, rF.Location(), fbF.entries[fbF.at].url, hF.going)
-		}
-		rF.BeforeNavigate = nil
-		rF.Push("/finish")
-		fbF.settle(hF)
-		inStep(t, fbF, rF, hF)
-		if fbF.entries[fbF.at].url != "/app/finish" {
-			t.Fatalf("allow=%v push after forward: %v", allow, fbF.entries[fbF.at].url)
-		}
-	}
-
-	// 51 pushes in a 50-entry browser + 51 Back() calls leaves /0 at index 0
-	// with no stale forward entries behind it, and supports vetoed/allowed Back
-	// after Forward as well as subsequent Push.
-	fb51, r51, h51 := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-	fb51.max = 50
-	for i := 1; i <= 51; i++ {
-		r51.Push(fmt.Sprintf("/%d", i))
-	}
-	for range 51 {
-		r51.Back()
-		fb51.settle(h51)
-	}
-	if fb51.at != 0 || fb51.entries[0].url != "/app/0" || r51.Location() != "/0" {
-		t.Fatalf("after 51 backs: at=%d first=%q loc=%q", fb51.at, fb51.entries[0].url, r51.Location())
-	}
-	fb51.visit(h51, -1) // no-op at index 0; must not navigate forward to /50
-	if r51.Location() != "/0" || fb51.at != 0 {
-		t.Fatalf("browser back at /0 moved to %q (at=%d)", r51.Location(), fb51.at)
-	}
-	// Go Forward to /1, veto Back to /0, then allow Back to /0 and Push("/finish").
-	fb51.visit(h51, 1)
-	if r51.Location() != "/1" {
-		t.Fatalf("forward to /1: %q", r51.Location())
-	}
-	r51.BeforeNavigate = func(NavigationEvent) bool { return false }
-	fb51.visit(h51, -1)
-	if h51.going || r51.Location() != "/1" || fb51.at != 1 || r51.browserLocation(js.Global().Get("location")) != "/1" {
-		t.Fatalf("vetoed back after 51-push eviction: at=%d loc=%q browser=%q going=%v",
-			fb51.at, r51.Location(), fb51.entries[fb51.at].url, h51.going)
-	}
-	r51.BeforeNavigate = nil
-	fb51.visit(h51, -1)
-	if r51.Location() != "/0" || fb51.at != 0 {
-		t.Fatalf("allowed back to /0: at=%d loc=%q", fb51.at, r51.Location())
-	}
-	r51.Push("/finish")
-	fb51.settle(h51)
-	inStep(t, fb51, r51, h51)
-	if fb51.entries[fb51.at].url != "/app/finish" {
-		t.Fatalf("push /finish after 51-push eviction: %q", fb51.entries[fb51.at].url)
-	}
-
-	// Large forward jump after eviction re-anchors without deadlocking and
-	// handles repeated full-span round-trips in both small and 50-entry browsers.
-	for _, tc := range []struct {
-		max, pushes int
-	}{
-		{5, 20},
-		{50, 60},
-	} {
-		fbJ, rJ, hJ := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-		fbJ.max = tc.max
-		for i := 1; i <= tc.pushes; i++ {
-			rJ.Push(fmt.Sprintf("/%d", i))
-		}
-		for range 2 {
-			rJ.Go(-tc.pushes)
-			fbJ.settle(hJ)
-			if hJ.going || rJ.Location() != "/0" || fbJ.entries[fbJ.at].url != "/app/0" {
-				t.Fatalf("max=%d back jump: loc=%q url=%q going=%v to=%d",
-					tc.max, rJ.Location(), fbJ.entries[fbJ.at].url, hJ.going, hJ.to)
-			}
-			rJ.Go(tc.pushes)
-			fbJ.settle(hJ)
-			want := fmt.Sprintf("/%d", tc.pushes)
-			if hJ.going || rJ.Location() != want || fbJ.entries[fbJ.at].url != "/app"+want {
-				t.Fatalf("max=%d forward jump: loc=%q url=%q going=%v to=%d",
-					tc.max, rJ.Location(), fbJ.entries[fbJ.at].url, hJ.going, hJ.to)
-			}
-		}
-	}
-
-	// Truncating history after eviction must not lock h.cap to the truncated length.
-	for _, branch := range []bool{true, false} {
-		fbW, rW, hW := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-		fbW.max = 50
-		for i := 1; i <= 51; i++ {
-			rW.Push(fmt.Sprintf("/%d", i))
-		}
-		rW.Go(-49)
-		fbW.settle(hW)
-		if branch {
-			rW.Push("/new")
-			fbW.settle(hW)
-			rW.Back()
-			fbW.settle(hW)
-		}
-		checkW := func(step string) {
-			t.Helper()
-			if hW.going || fbW.entries[fbW.at].url != "/app"+rW.Location() {
-				t.Fatalf("branch=%v %s: browser[%d of %d]=%q router=%q last=%d cap=%d going=%v to=%d",
-					branch, step, fbW.at, len(fbW.entries), fbW.entries[fbW.at].url, rW.Location(), hW.last, hW.cap, hW.going, hW.to)
-			}
-		}
-		checkW("initial")
-		rW.Back()
-		fbW.settle(hW)
-		checkW("back1")
-		rW.Back()
-		fbW.settle(hW)
-		checkW("back2")
-		rW.Push("/finish")
-		fbW.settle(hW)
-		checkW("finish")
-	}
-
-	// Multi-jump round trips across a 50-entry browser stay synchronized.
-	fbM, rM, hM := routerInBrowserMode(t, HistoryPath, "/app/", "/0")
-	fbM.max = 50
-	for i := 1; i <= 99; i++ {
-		rM.Push(fmt.Sprintf("/%d", i))
-	}
-	for _, delta := range []int{-99, 99, -75, 75, -99, 79, -74} {
-		rM.Go(delta)
-		fbM.settle(hM)
-		if hM.going || fbM.entries[fbM.at].url != "/app"+rM.Location() {
-			t.Fatalf("delta=%d browser[%d of %d]=%q router=%q last=%d cap=%d going=%v to=%d",
-				delta, fbM.at, len(fbM.entries), fbM.entries[fbM.at].url, rM.Location(), hM.last, hM.cap, hM.going, hM.to)
-		}
-	}
-
-	// Growth past a temporarily learned cap clears h.cap so later pushes aren't truncated.
-	fbG, rG, hG := routerInBrowserMode(t, HistoryPath, "/app/", "/0", "/1", "/2")
-	hG.cap = 2
-	rG.Push("/3")
-	fbG.settle(hG)
-	if hG.cap != 0 || len(fbG.entries) != 4 {
-		t.Fatalf("cap did not clear on growth: cap=%d entries=%v", hG.cap, fbG.entries)
-	}
-	rG.Go(-3)
-	fbG.settle(hG)
-	inStep(t, fbG, rG, hG)
 }
 
 // Whatever the app, its guard and the browser's user do, in whatever
 // order, the browser ends up where the router is.
 func TestRouterJSRandom(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		mode  HistoryMode
-		base  string
-		max   int
-		seeds uint64
+		name string
+		mode HistoryMode
+		base string
+		// max is how many entries the browser keeps, pages how many the
+		// router goes to first, and far how far a move goes.
+		max, pages, far int
+		seeds           uint64
 	}{
-		{"hash", HistoryHash, "", 0, 3000},
-		{"path", HistoryPath, "/app", 0, 1500},
-		{"capped", HistoryPath, "/app", 5, 1000},
+		{"hash", HistoryHash, "", 0, 3, 3, 3000},
+		{"path", HistoryPath, "/app", 0, 3, 3, 1500},
+		{"full", HistoryPath, "/app", 50, 60, 60, 1000},
+		{"short", HistoryPath, "/app", 5, 3, 3, 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for seed := range tc.seeds {
 				rnd := rand.New(rand.NewPCG(seed, uint64(tc.mode)+uint64(tc.max)*8))
-				fb, r, h := routerInBrowserMode(t, tc.mode, tc.base, "/0", "/1", "/2")
+				fb, r, h := routerInBrowserMode(t, tc.mode, tc.base, "/0")
 				fb.max = tc.max
-				page := 2
+				page := 0
+				for page < tc.pages-1 {
+					page++
+					r.Push(fmt.Sprintf("/%d", page))
+				}
+				far := func() int { return rnd.IntN(2*tc.far+1) - tc.far }
 				move := func() {
 					switch page++; rnd.IntN(4) {
 					case 0, 1:
@@ -896,7 +729,7 @@ func TestRouterJSRandom(t *testing.T) {
 					case 2:
 						r.Replace(fmt.Sprintf("/%d", page))
 					default:
-						r.Go(rnd.IntN(7) - 3)
+						r.Go(far())
 					}
 				}
 				guard := func(NavigationEvent) bool {
@@ -909,7 +742,7 @@ func TestRouterJSRandom(t *testing.T) {
 				verify := func() {
 					t.Helper()
 					fb.settle(h)
-					if tc.max == 0 {
+					if tc.max == 0 || tc.max > maxHistory {
 						inStep(t, fb, r, h)
 						return
 					}
@@ -925,7 +758,7 @@ func TestRouterJSRandom(t *testing.T) {
 					case 0, 1, 2:
 						move()
 					case 3, 4:
-						fb.goTo(h, rnd.IntN(7)-3)
+						fb.goTo(h, far())
 					case 5:
 						page++
 						fb.typed(h, fmt.Sprintf("/typed%d", page))

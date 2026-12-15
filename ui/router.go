@@ -235,12 +235,12 @@ type routeEntry struct {
 	inTab bool
 }
 
-const (
-	// maxHistory is how many entries a history holds, and keptPages how
-	// many pages of it besides the one shown keep their elements.
-	maxHistory = 100
-	keptPages  = 10
-)
+// maxHistory is how many entries a history holds, fewer in browsers.
+var maxHistory = 100
+
+// keptPages is how many pages of the history besides the one shown keep
+// their elements.
+const keptPages = 10
 
 // NewRouter returns a router showing the page at path.
 func NewRouter(path string) *Router {

@@ -1179,7 +1179,8 @@ gained one field, `SurfaceNative.Canvas`.
   The router moves at once and `sync` has the tab follow: it writes the
   entries the tab lacks (`routeEntry.inTab`) and goes to the one shown,
   waiting for the `popstate` of each `history.go`, as browsers go through
-  their history later. So what `Router.BeforeNavigate` refuses or
+  their history later. In browsers `maxHistory` is 49, as they keep 50
+  entries: the tab has every page the router can go to. So what `Router.BeforeNavigate` refuses or
   redirects after the browser moved needs nothing of its own. A `popstate` of the
   browser's own buttons goes to the entry of its number; one just before
   the router's first or after its last, as after a reload (which takes

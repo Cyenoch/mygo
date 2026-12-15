@@ -5,7 +5,6 @@ package ui
 import (
 	"net/url"
 	"path"
-	"slices"
 	"strings"
 	"syscall/js"
 	"time"
@@ -13,7 +12,13 @@ import (
 	"github.com/egoist/mygo/internal/reactive"
 )
 
-func init() { browserHistory = &tabHistory{} }
+func init() {
+	browserHistory = &tabHistory{}
+	// What Chrome and Firefox keep (Safari keeps 100), less the entry of a
+	// location typed that BeforeNavigate refuses: the tab has each of the
+	// router's.
+	maxHistory = 49
+}
 
 // tabHistory is the history of the browser's tab: the router following
 // it keeps its location in the URL (in the fragment by default, or in the
@@ -38,12 +43,8 @@ type tabHistory struct {
 	pops  int
 	later func(fn func())
 	// popping tells that the router follows the browser (popped).
-	popping bool
-	// cap is the browser history limit, learned when pushState stops
-	// growing it; mayHaveForward notes unvisited entries from before claim.
-	cap            int
-	mayHaveForward bool
-	popstate       js.Func
+	popping  bool
+	popstate js.Func
 }
 
 // stateKey is the property of history.state holding an entry's number.
@@ -118,7 +119,6 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 	// router's opening entry there before BeforeNavigate may redirect.
 	n, _ := entryNumber(state)
 	h.at, h.last, h.going = n, n, false
-	h.cap, h.mayHaveForward = 0, js.Global().Get("history").Get("length").Int() > 1
 	r.base = max(0, n-r.at)
 	if loc := r.firstLocation(js.Global().Get("location"), state); loc != "" {
 		h.popping = true
@@ -148,70 +148,27 @@ func (h *tabHistory) sync() {
 	// A location typed in drops the browser's entries after it, the
 	// router's among them: they follow its last.
 	r.base = min(r.base, h.last+1)
-	for {
-		start, end := 0, len(r.entries)
-		if h.cap > 0 {
-			start = max(0, r.at-h.cap+1)
-			end = min(len(r.entries), start+h.cap)
+	for i, e := range r.entries {
+		if e.inTab {
+			continue
 		}
-		for i := start; i < end; i++ {
-			e := r.entries[i]
-			n := r.base + i
-			if e.inTab || h.cap > 0 && i < r.at && r.entries[r.at].inTab && n < h.last-js.Global().Get("history").Get("length").Int()+1 {
-				continue
+		n, final := r.base+i, i == len(r.entries)-1
+		// The browser's entries after the router's last go as it is pushed.
+		if h.last >= n && (i == 0 || h.at != n-1 && (!final || h.last == n)) {
+			if !h.goTo(n) {
+				return
 			}
-			final := i == len(r.entries)-1
-			// The browser's entries after the router's last go as it is pushed.
-			if i == start && n > h.last+1 {
-				if !h.reanchor(n, e.loc) {
-					return
-				}
-			} else if h.last >= n && (i == start || h.at != n-1 && (!final || h.last == n)) {
-				if !h.goTo(n) {
-					return
-				}
-				h.write("replaceState", n, e.loc)
-			} else {
-				if !h.goTo(n - 1) {
-					return
-				}
-				h.write("pushState", n, e.loc)
-				h.drop(n + 1)
-			}
-			e.inTab = true
-		}
-		if !h.goTo(r.base + r.at) {
-			return
-		}
-		// goTo may re-anchor an evicted entry and drop those after it, or
-		// write may clear a stale cap; loop once to push fitting forward entries.
-		if h.cap > 0 {
-			end = min(len(r.entries), max(0, r.at-h.cap+1)+h.cap)
+			h.write("replaceState", n, e.loc)
 		} else {
-			end = len(r.entries)
+			if !h.goTo(n - 1) {
+				return
+			}
+			h.write("pushState", n, e.loc)
+			h.drop(n + 1)
 		}
-		if !slices.ContainsFunc(r.entries[r.at+1:end], func(e *routeEntry) bool { return !e.inTab }) {
-			return
-		}
+		e.inTab = true
 	}
-}
-
-// reanchor moves to the browser's oldest entry before replacing it with n,
-// clearing prior inTab marks and dropping everything after n.
-func (h *tabHistory) reanchor(n int, loc string) bool {
-	history := js.Global().Get("history")
-	oldest := h.last - history.Get("length").Int() + 1
-	if h.at > oldest {
-		h.going, h.to = true, oldest
-		history.Call("go", oldest-h.at)
-		return false
-	}
-	for _, prev := range h.r.entries[:min(max(0, n-h.r.base), len(h.r.entries))] {
-		prev.inTab = false
-	}
-	h.write("replaceState", n, loc)
-	h.drop(n + 1)
-	return true
+	h.goTo(r.base + r.at)
 }
 
 // goTo takes the browser to entry n and reports whether it is there
@@ -221,14 +178,12 @@ func (h *tabHistory) goTo(n int) bool {
 		return true
 	}
 	history := js.Global().Get("history")
-	if length := history.Get("length").Int(); n < h.at && h.last-n >= length {
-		// Browsers keep fewer entries than a router (50, in Chrome), and
-		// go nowhere past their first: move to the oldest entry first so
-		// replacing it leaves nothing stale behind it.
-		if h.cap == 0 && h.at == h.last && !h.mayHaveForward {
-			h.cap = length
-		}
-		return h.reanchor(n, h.r.entries[n-h.r.base].loc)
+	if h.last-n >= history.Get("length").Int() {
+		// A browser set to keep fewer entries than maxHistory goes nowhere
+		// past its first: this one takes the place of n.
+		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
+		h.drop(n + 1)
+		return true
 	}
 	h.going, h.to = true, n
 	history.Call("go", n-h.at)
@@ -238,26 +193,8 @@ func (h *tabHistory) goTo(n int) bool {
 // write records entry n, of location loc, in the browser's current one
 // (replaceState) or a new one (pushState).
 func (h *tabHistory) write(method string, n int, loc string) {
-	history := js.Global().Get("history")
-	before, atEnd := 0, h.at == h.last
-	if method == "pushState" {
-		before = history.Get("length").Int()
-	}
-	history.Call(method, map[string]any{stateKey: n}, "", h.r.browserURLFor(loc))
+	js.Global().Get("history").Call(method, map[string]any{stateKey: n}, "", h.r.browserURLFor(loc))
 	h.at, h.last = n, max(h.last, n)
-	if method == "pushState" {
-		after := history.Get("length").Int()
-		if h.cap > 0 && after > h.cap {
-			h.cap = 0
-		}
-		if atEnd && !h.mayHaveForward && after == before && after > 0 {
-			h.cap = after
-			if evict := n - after - h.r.base; evict >= 0 && evict < len(h.r.entries) {
-				h.r.entries[evict].inTab = false
-			}
-		}
-		h.mayHaveForward = false
-	}
 }
 
 // drop notes that the browser forgot its entries from the n-th on.
@@ -328,7 +265,7 @@ func (h *tabHistory) follow(n int, loc string, numbered bool) {
 	switch k {
 	case -1:
 		e.pages, _ = r.shared(r.entries[0], p)
-		r.entries = append([]*routeEntry{e}, r.entries...)
+		r.entries = append([]*routeEntry{e}, r.entries[:min(len(r.entries), maxHistory-1)]...)
 		r.base--
 		r.at, r.step = 0, -1
 		r.changed()
