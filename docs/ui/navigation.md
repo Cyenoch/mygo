@@ -137,6 +137,12 @@ away, it takes no clicks or focus. In tests, advance the clock past the
 transition (`tt.Advance(time.Second)`) or use `PageNone` before clicking
 in the new page.
 
+In `Router.View`, call `r.Transition(ui.PageSlide)` or `r.Animation(ui.Snappy)`
+to override either setting for one page. The page coming in sets the
+transition and animation on `Push`, `Forward` and `Replace`. Going back
+uses the page going out. Use `r.Transition(ui.PageNone)` for an instant
+change in both directions.
+
 ## Browser history
 
 In a browser, the first router a window mounts follows the tab's history.
