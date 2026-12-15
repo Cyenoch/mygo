@@ -34,11 +34,13 @@ import (
 // "web".
 const webPlatform = "js/wasm"
 
+func (c *Config) webBase() string { return (&url.URL{Path: c.WebBasePath}).EscapedPath() }
+
 // webPage returns the page loading the app from wasm: a spinner while it
 // loads, then its windows, which fill the page. In development, it reloads
 // as the app is rebuilt, and shows why a build failed.
 func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
-	base := (&url.URL{Path: c.WebBasePath}).EscapedPath()
+	base := c.webBase()
 	var b strings.Builder
 	b.WriteString(`<!doctype html>
 <html lang="en">
@@ -88,6 +90,7 @@ func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
       // mygo dev: a new build reloads the page; one that failed shows why.
       const events = new EventSource("` + devEvents + `")
       events.addEventListener("reload", () => location.reload())
+      events.addEventListener("move", (e) => location.replace(e.data))
       events.addEventListener("build-error", (e) => {
         let pre = document.getElementById("mygo-build-error")
         if (!pre) {
@@ -226,6 +229,7 @@ const devEvents = "/__mygo/events"
 // loader and the last build that compiled, with the events that reload
 // pages.
 type webDev struct {
+	origin string
 	loader []byte
 	locale string // of -lang, which the app reads as MYGO_LOCALE
 
@@ -236,6 +240,8 @@ type webDev struct {
 	failure string // why the last build failed, "" after one that compiled
 	clients map[chan [2]string]bool
 }
+
+func (d *webDev) url() string { return d.origin + cmp.Or(d.c.webBase(), "/") }
 
 func (d *webDev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
@@ -381,10 +387,16 @@ func (d *webDev) build(ctx context.Context, wasm, why string) bool {
 	}
 	t.done("Built " + c.Name + " for browsers " + dim("("+detail+")"))
 	d.mu.Lock()
+	moved := d.c.WebBasePath != c.WebBasePath
 	d.c, d.icon = c, icon
 	d.wasm, d.failure = data, ""
 	d.mu.Unlock()
-	d.broadcast("reload", "{}")
+	if moved {
+		con.println("  " + cyan(con.sym.arrow) + " Serving at " + bold(d.url()))
+		d.broadcast("move", cmp.Or(c.webBase(), "/"))
+	} else {
+		d.broadcast("reload", "{}")
+	}
 	return true
 }
 
@@ -410,11 +422,10 @@ func runWebDev(ctx context.Context, c *Config, port int, open bool, locale strin
 	if err != nil {
 		return err
 	}
+	d.origin = "http://localhost:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
-	base := (&url.URL{Path: c.WebBasePath}).EscapedPath()
-	url := "http://localhost:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + cmp.Or(base, "/")
 
 	work, err := os.MkdirTemp("", "mygo-web-dev-")
 	if err != nil {
@@ -435,9 +446,9 @@ func runWebDev(ctx context.Context, c *Config, port int, open bool, locale strin
 		return err
 	}
 	d.build(ctx, wasm, "")
-	con.println("\n  " + cyan(con.sym.arrow) + " Serving at " + bold(url))
+	con.println("\n  " + cyan(con.sym.arrow) + " Serving at " + bold(d.url()))
 	if open {
-		openBrowser(url)
+		openBrowser(d.url())
 	}
 	msg := "  " + cyan(con.sym.arrow) + " Watching for changes\n"
 	if keys != nil {
@@ -462,7 +473,7 @@ func runWebDev(ctx context.Context, c *Config, port int, open bool, locale strin
 			case key == "r":
 				d.build(ctx, wasm, "")
 			case key == "o":
-				openBrowser(url)
+				openBrowser(d.url())
 			case key == "c":
 				con.clearScreen()
 			case key == "q":

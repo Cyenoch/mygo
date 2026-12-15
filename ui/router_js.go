@@ -28,6 +28,13 @@ type tabHistory struct {
 // stateKey is the property of history.state holding an entry's number.
 const stateKey = "mygoEntry"
 
+// Use the browser's URL serializer so a popstate matches the stored query.
+func (*tabHistory) search(query string) string {
+	u := js.Global().Get("URL").New("https://localhost/")
+	u.Set("search", query)
+	return u.Get("search").String()
+}
+
 // claim has r, shown in e, follow the history when no open window's
 // router does: it shows the page of the URL, if any, and takes
 // over the browser's entry.
@@ -156,7 +163,8 @@ func (r *Router) browserURL() string {
 
 func (r *Router) browserLocation(u js.Value) string {
 	if r.HistoryMode == HistoryPath {
-		p, base := path.Clean(u.Get("pathname").String()), r.browserBase()
+		p := path.Clean(escapeParts(u.Get("pathname").String()))
+		base := r.browserBase()
 		if p == base {
 			p = "/"
 		} else if strings.HasPrefix(p, base+"/") {

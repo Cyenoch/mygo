@@ -167,7 +167,7 @@ func TestWebDevReloadsConfig(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod":         "module example.com/webdev\n\n" + goDirective(t) + "\n",
-		"mygo.json":      `{"name":"Before","main":"./before","icon":"before.png"}`,
+		"mygo.json":      `{"name":"Before","main":"./before","icon":"before.png","webBasePath":"/app/"}`,
 		"before/main.go": "package main\nfunc main() {}\n",
 		"before.png":     "before icon",
 	})
@@ -179,13 +179,15 @@ func TestWebDevReloadsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &webDev{c: c, icon: icon}
+	d := &webDev{c: c, icon: icon, origin: "http://localhost:5174"}
 	wasm := filepath.Join(t.TempDir(), "app.wasm")
 	if !d.build(context.Background(), wasm, "") {
 		t.Fatal(d.failure)
 	}
+	client := make(chan [2]string, 1)
+	d.clients = map[chan [2]string]bool{client: true}
 	writeFiles(t, dir, map[string]string{
-		"mygo.json":     `{"name":"After","main":"./after","icon":"after.svg"}`,
+		"mygo.json":     `{"name":"After","main":"./after","icon":"after.svg","webBasePath":"/new/"}`,
 		"after/main.go": "package main\nfunc main() {}\n",
 		"after.svg":     "<svg></svg>",
 	})
@@ -201,17 +203,23 @@ func TestWebDevReloadsConfig(t *testing.T) {
 		d.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		return w
 	}
-	page := get("/").Body.String()
-	if !strings.Contains(page, "<title>After</title>") || !strings.Contains(page, `href="icon.svg"`) {
+	if event := wait.For(t, "the new app URL", client); event != [2]string{"move", "/new/"} {
+		t.Fatalf("the open page received %q", event)
+	}
+	if got := d.url(); got != "http://localhost:5174/new/" {
+		t.Errorf("the dev server opens %q", got)
+	}
+	page := get("/new/").Body.String()
+	if !strings.Contains(page, "<title>After</title>") || !strings.Contains(page, `href="/new/icon.svg"`) {
 		t.Errorf("page uses stale config: %s", page)
 	}
-	if icon := get("/icon.svg"); icon.Code != http.StatusOK || icon.Body.String() != "<svg></svg>" {
+	if icon := get("/new/icon.svg"); icon.Code != http.StatusOK || icon.Body.String() != "<svg></svg>" {
 		t.Errorf("icon was not reloaded: %d %q", icon.Code, icon.Body.String())
 	}
-	if old := get("/icon.png"); old.Code != http.StatusNotFound {
+	if old := get("/new/icon.png"); old.Code != http.StatusNotFound {
 		t.Errorf("old icon still served: %d", old.Code)
 	}
-	good := get("/app.wasm").Body.Bytes()
+	good := get("/new/app.wasm").Body.Bytes()
 	if !bytes.HasPrefix(good, []byte("\x00asm")) {
 		t.Fatal("rebuild did not serve WebAssembly")
 	}
@@ -219,7 +227,7 @@ func TestWebDevReloadsConfig(t *testing.T) {
 	if d.build(context.Background(), wasm, "mygo.json changed") || d.failure == "" {
 		t.Fatal("invalid config did not fail the build")
 	}
-	if get("/").Body.String() != page || !bytes.Equal(get("/app.wasm").Body.Bytes(), good) {
+	if get("/new/").Body.String() != page || !bytes.Equal(get("/new/app.wasm").Body.Bytes(), good) {
 		t.Error("a failed rebuild replaced the last successful build")
 	}
 }
