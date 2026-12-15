@@ -3,6 +3,8 @@
 package ui
 
 import (
+	"net/url"
+	"path"
 	"strings"
 	"syscall/js"
 )
@@ -10,8 +12,8 @@ import (
 func init() { browserHistory = &tabHistory{} }
 
 // tabHistory is the history of the browser's tab: the router following
-// it keeps its location in the URL's fragment, as "#/notes/42", and the
-// number of its entry (Router.base + Router.at) in the state of the
+// it keeps its location in the URL and the number of its entry
+// (Router.base + Router.at) in the state of the
 // browser's entry, which tells where the browser's back and forward
 // buttons go among the router's entries.
 type tabHistory struct {
@@ -27,10 +29,10 @@ type tabHistory struct {
 const stateKey = "mygoEntry"
 
 // claim has r, shown in e, follow the history when no open window's
-// router does: it shows the page of the URL's fragment, if any, and takes
+// router does: it shows the page of the URL, if any, and takes
 // over the browser's entry.
 func (h *tabHistory) claim(r *Router, e *engine) {
-	if h.r == r {
+	if h.r == r || r.HistoryMode == HistoryMemory {
 		return
 	}
 	// A Tester's routers leave the page's history alone, as do those of
@@ -48,7 +50,7 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 			if r == nil || e == nil || e.closed {
 				return nil
 			}
-			state, loc := historyState(), fragment()
+			state, loc := historyState(), r.browserLocation(js.Global().Get("location"))
 			e.host.post(func() {
 				if h.r == r {
 					e.handle(func() { h.popped(state, loc) })
@@ -58,7 +60,7 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 		})
 		js.Global().Call("addEventListener", "popstate", h.popstate)
 	}
-	if loc := fragment(); loc != "" {
+	if loc := r.browserLocation(js.Global().Get("location")); loc != "" {
 		h.popping = true
 		r.Replace(loc)
 		h.popping = false
@@ -95,7 +97,7 @@ func (h *tabHistory) went(r *Router, n int) {
 // (replaceState) or a new one (pushState).
 func (h *tabHistory) write(method string, r *Router) {
 	state := map[string]any{stateKey: r.base + r.at}
-	js.Global().Get("history").Call(method, state, "", "#"+r.current().loc)
+	js.Global().Get("history").Call(method, state, "", r.browserURL())
 }
 
 // popped shows the router's entry the browser went to: by its number,
@@ -140,10 +142,29 @@ func (h *tabHistory) popped(state js.Value, loc string) {
 // historyState returns history.state.
 func historyState() js.Value { return js.Global().Get("history").Get("state") }
 
-// fragment returns the location in the URL's fragment, "" without one:
-// "#/notes/42" is "/notes/42".
-func fragment() string {
-	hash := js.Global().Get("location").Get("hash").String()
+func (r *Router) browserBase() string {
+	u := url.URL{Path: path.Clean("/" + r.BasePath)}
+	return strings.TrimSuffix(u.EscapedPath(), "/")
+}
+
+func (r *Router) browserURL() string {
+	if r.HistoryMode == HistoryPath {
+		return r.browserBase() + r.current().loc
+	}
+	return "#" + r.current().loc
+}
+
+func (r *Router) browserLocation(u js.Value) string {
+	if r.HistoryMode == HistoryPath {
+		p, base := path.Clean(u.Get("pathname").String()), r.browserBase()
+		if p == base {
+			p = "/"
+		} else if strings.HasPrefix(p, base+"/") {
+			p = p[len(base):]
+		}
+		return p + u.Get("search").String()
+	}
+	hash := u.Get("hash").String()
 	loc, ok := strings.CutPrefix(hash, "#")
 	if !ok || !strings.HasPrefix(loc, "/") {
 		return ""

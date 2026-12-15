@@ -70,6 +70,12 @@ type Router struct {
 	Transition PageTransition
 	Animation  *Animation
 
+	// HistoryMode chooses how the router follows the browser's history.
+	// BasePath is the directory holding the app with HistoryPath, as
+	// "/app" (default "/"). Set both before View. Elsewhere they have no effect.
+	HistoryMode HistoryMode
+	BasePath    string
+
 	// SystemStack has phones show the pages as the system's own stack of
 	// screens: the history up to the page shown is the stack, under the
 	// system's navigation bar, which shows the title of the page
@@ -118,6 +124,15 @@ type Router struct {
 	// back below, and 0 in place (Replace).
 	step int
 }
+
+// HistoryMode chooses how a Router uses the browser tab's history.
+type HistoryMode uint8
+
+const (
+	HistoryHash   HistoryMode = iota // Keep the location in the URL's fragment, as "#/notes/42".
+	HistoryPath                      // Use the URL's path and query, as "/notes/42?tab=info".
+	HistoryMemory                    // Leave the tab's history to another router.
+)
 
 // PageTransition is how a Router's pages replace each other.
 type PageTransition uint8

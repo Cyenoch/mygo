@@ -40,6 +40,23 @@ func TestWebPage(t *testing.T) {
 	}
 }
 
+func TestWebPageBasePath(t *testing.T) {
+	for _, base := range []string{"/", "my app/"} {
+		c := &Config{WebBasePath: base}
+		c.applyDefaults()
+		page := webPage(c, "demo.0123abcd.wasm", "icon.png", false, "")
+		prefix := "/"
+		if base != "/" {
+			prefix = "/my%20app/"
+		}
+		for _, asset := range []string{`fetch("` + prefix + `demo.0123abcd.wasm")`, `src="` + prefix + `wasm_exec.js"`, `href="` + prefix + `icon.png"`} {
+			if !strings.Contains(page, asset) {
+				t.Errorf("base %q: the page lacks %s", base, asset)
+			}
+		}
+	}
+}
+
 func TestIsWebPlatform(t *testing.T) {
 	for p, want := range map[string]bool{"web": true, "js/wasm": true, "linux/amd64": false, "wasm": false} {
 		if isWebPlatform(p) != want {
@@ -111,6 +128,34 @@ func TestWebDev(t *testing.T) {
 	d.broadcast("reload", "{}")
 	if e := next(); !strings.HasPrefix(e, "event: reload") {
 		t.Errorf("build %q", e)
+	}
+}
+
+func TestWebDevRoutes(t *testing.T) {
+	d := &webDev{c: &Config{WebBasePath: "/app/", Icon: "icon.svg"}, icon: []byte("<svg/>"), loader: []byte("// loader"), wasm: []byte("\x00asm")}
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w
+	}
+	for _, path := range []string{"/app", "/app/", "/app/index.html", "/app/auth/callback?code=a.b&state=ok"} {
+		if w := get(path); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `fetch("/app/app.wasm")`) {
+			t.Errorf("%s did not load the app", path)
+		}
+	}
+	for path, want := range map[string]string{"/app/wasm_exec.js": "// loader", "/app/app.wasm": "\x00asm", "/app/icon.svg": "<svg/>"} {
+		if w := get(path); w.Body.String() != want {
+			t.Errorf("%s served %q", path, w.Body.String())
+		}
+	}
+	for _, path := range []string{"/apple/42", "/app/missing.wasm", "/app/notes/app.js", "/app/style.css", "/app/missing.svg", "/app/favicon.ico", "/app/a.png", "/app/a.js.map"} {
+		if w := get(path); w.Code != http.StatusNotFound {
+			t.Errorf("%s returned %d", path, w.Code)
+		}
+	}
+	d.c.WebBasePath = ""
+	if w := get("/notes/42"); w.Code != http.StatusNotFound {
+		t.Errorf("without webBasePath, /notes/42 returned %d", w.Code)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,8 +11,10 @@ import (
 	"html"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -35,6 +38,7 @@ const webPlatform = "js/wasm"
 // loads, then its windows, which fill the page. In development, it reloads
 // as the app is rebuilt, and shows why a build failed.
 func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
+	base := (&url.URL{Path: c.WebBasePath}).EscapedPath()
 	var b strings.Builder
 	b.WriteString(`<!doctype html>
 <html lang="en">
@@ -44,7 +48,7 @@ func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
     <title>` + html.EscapeString(c.Name) + `</title>
 `)
 	if icon != "" {
-		b.WriteString(`    <link rel="icon" href="` + icon + `" />
+		b.WriteString(`    <link rel="icon" href="` + html.EscapeString(base+icon) + `" />
 `)
 	}
 	b.WriteString(`    <style>
@@ -70,7 +74,7 @@ func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
 	}
 	b.WriteString(`      </g>
     </svg>
-    <script src="wasm_exec.js"></script>
+    <script src="` + html.EscapeString(base) + `wasm_exec.js"></script>
     <script>
       const go = new Go()
 `)
@@ -95,7 +99,7 @@ func webPage(c *Config, wasm, icon string, dev bool, locale string) string {
       })
 `)
 	}
-	b.WriteString(`      WebAssembly.instantiateStreaming(fetch("` + wasm + `"), go.importObject)
+	b.WriteString(`      WebAssembly.instantiateStreaming(fetch("` + base + wasm + `"), go.importObject)
         .then((r) => go.run(r.instance))
         .catch((e) => {
           const p = document.createElement("p")
@@ -238,7 +242,22 @@ func (d *webDev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, icon, wasm := d.c, d.icon, d.wasm
 	d.mu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
-	switch r.URL.Path {
+	p := r.URL.Path
+	if p == devEvents {
+		d.events(w, r)
+		return
+	}
+	if base := strings.TrimSuffix(c.WebBasePath, "/"); base != "" {
+		if p != base && !strings.HasPrefix(p, base+"/") {
+			http.NotFound(w, r)
+			return
+		}
+		p = p[len(base):]
+	}
+	if c.WebBasePath != "" && path.Ext(strings.TrimRight(p, "/")) == "" {
+		p = "/"
+	}
+	switch p {
 	case "/", "/index.html":
 		iconName := ""
 		if icon != nil {
@@ -252,10 +271,8 @@ func (d *webDev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/app.wasm":
 		w.Header().Set("Content-Type", "application/wasm")
 		_, _ = w.Write(wasm)
-	case devEvents:
-		d.events(w, r)
 	default:
-		if icon != nil && r.URL.Path == "/icon"+filepath.Ext(c.Icon) {
+		if icon != nil && p == "/icon"+filepath.Ext(c.Icon) {
 			_, _ = w.Write(icon)
 			return
 		}
@@ -396,7 +413,8 @@ func runWebDev(ctx context.Context, c *Config, port int, open bool, locale strin
 	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
-	url := "http://localhost:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + "/"
+	base := (&url.URL{Path: c.WebBasePath}).EscapedPath()
+	url := "http://localhost:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + cmp.Or(base, "/")
 
 	work, err := os.MkdirTemp("", "mygo-web-dev-")
 	if err != nil {
