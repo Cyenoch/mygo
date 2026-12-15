@@ -110,9 +110,8 @@ type Router struct {
 	views []*routeView
 	// stacked is set while the window shows the pages as the system's
 	// stack (router_stack.go), stackMoves while the system moves them
-	// itself; keyed counts the keys of entries in it.
+	// itself.
 	stacked, stackMoves bool
-	keyed               uint64
 	// step is the way the latest navigation went in the history, which
 	// PageSlide slides by: forward (Push, Forward, ReplaceForward) above 0,
 	// back below, and 0 in place (Replace).
@@ -581,14 +580,24 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 // back button calls OnPopAttempt. The router can still go Back itself.
 // It has no effect on the first page or on other platforms.
 func (r *Route) PreventPop[V BoolValue](v V) {
-	r.page.preventPop, _ = boolReader(v)
+	pg := r.page
+	if pg.preventPop == nil {
+		pg.preventPop = reactive.NewSignal(false).OwnedWrite()
+		r.router.madeSignal().Notify()
+	}
+	bindBool(v, pg.preventPop.Set)
+	reactive.OnCleanup(func() { pg.preventPop.Set(false) })
 }
 
 // OnPopAttempt calls fn when the user taps the back button while PreventPop
 // is true. For example, ask whether to discard edits and call Router.Back
 // if the user agrees. In a layout the innermost page preventing the pop
 // gets the tap.
-func (r *Route) OnPopAttempt(fn func()) { r.page.onPopAttempt = fn }
+func (r *Route) OnPopAttempt(fn func()) {
+	pg := r.page
+	pg.onPopAttempt = fn
+	reactive.OnCleanup(func() { pg.onPopAttempt = nil })
+}
 
 // Page returns the element holding the page, a column filling the router,
 // for its style.
@@ -656,7 +665,7 @@ type routePage struct {
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
 	hideTabs     bool
-	preventPop   func() bool
+	preventPop   *reactive.Signal[bool]
 	onPopAttempt func()
 }
 
@@ -840,7 +849,7 @@ func (v *routeView) make(id uint64, cur *routeEntry) *routePage {
 		r.live = map[uint64]*routePage{}
 	}
 	r.live[id] = pg
-	defer func() { m := r.madeSignal(); m.Set(m.Peek() + 1) }()
+	defer r.madeSignal().Notify()
 	pg.owner.Run(func() {
 		c.in(v.stage.id, 0, func() {
 			pg.frame = Column().baseStyle(pageStyle())
@@ -1156,6 +1165,7 @@ func (v *routeView) drop(pg *routePage) {
 	delete(v.pages, pg.id)
 	if v.r.live[pg.id] == pg {
 		delete(v.r.live, pg.id)
+		v.r.madeSignal().Notify()
 	}
 	delete(v.r.layouts, pg.id)
 }

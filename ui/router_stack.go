@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"sync/atomic"
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/reactive"
@@ -18,6 +19,9 @@ import (
 // page at once. On Android, whose apps move their pages themselves, the
 // router slides them as anywhere, under the system's toolbar. Only
 // fingers (touch.go) reach this, which desktops do not link.
+
+// A delayed back tap must not reach a new router in the same window.
+var nextScreenKey atomic.Uint64
 
 // routerStack is a window's stack (engine.stack).
 type routerStack struct {
@@ -76,9 +80,11 @@ func (f *fingers) router(v any) {
 	e.on(platform.SurfaceStackPopAttempt, func(ev platform.SurfaceEvent) bool {
 		// A second tap can reach us after the first took the page away.
 		if !st.gone && r.at > 0 && r.current().key == ev.ID {
-			if pg := r.preventingPop(r.current()); pg != nil && pg.onPopAttempt != nil {
-				e.handle(pg.onPopAttempt)
-			}
+			e.handle(func() {
+				if pg := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil && pg.onPopAttempt != nil {
+					pg.onPopAttempt()
+				}
+			})
 		}
 		return true
 	})
@@ -95,6 +101,9 @@ func (f *fingers) router(v any) {
 		}
 		delete(e.events, platform.SurfaceStackPopped)
 		delete(e.events, platform.SurfaceStackPopAttempt)
+		for _, en := range r.entries {
+			en.key = 0
+		}
 		if !e.closed && len(st.sent) > 0 {
 			// No screens take the stack away.
 			st.sent = nil
@@ -117,24 +126,23 @@ func (st *routerStack) screens() []platform.StackScreen {
 			en.title = t
 		}
 		if en.key == 0 {
-			r.keyed++
-			en.key = r.keyed
+			en.key = nextScreenKey.Add(1)
 			en.hideTabs = r.hidesTabs(en)
 		}
 		// The first screen is the window's own page, which the bar of
 		// tabs belongs to: it does not hide it.
 		screens = append(screens, platform.StackScreen{
 			Key: en.key, Title: en.title, HideTabs: i > 0 && en.hideTabs,
-			PreventPop: i > 0 && r.stackMoves && r.preventingPop(en) != nil,
+			PreventPop: i > 0 && r.stackMoves && r.preventingPop(en, (*reactive.Signal[bool]).Get) != nil,
 		})
 	}
 	return screens
 }
 
 // preventingPop returns the innermost page that prevents a pop of e.
-func (r *Router) preventingPop(e *routeEntry) *routePage {
+func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) *routePage {
 	for _, id := range slices.Backward(e.pages) {
-		if pg := r.live[id]; pg != nil && pg.preventPop != nil && pg.preventPop() {
+		if pg := r.live[id]; pg != nil && pg.preventPop != nil && read(pg.preventPop) {
 			return pg
 		}
 	}

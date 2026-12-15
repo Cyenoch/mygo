@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -268,6 +270,123 @@ func TestRouterSystemStackPreventPop(t *testing.T) {
 	tt.Frame()
 	if sc := s.last()[1]; sc.PreventPop || sc.Key != key {
 		t.Errorf("saved editor: %+v", sc)
+	}
+}
+
+func TestRouterSystemStackPendingPreventPop(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	f := newFetcher()
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit") {
+				rt.PreventPop(NewAsync(nil, func(ctx context.Context, _ struct{}) (bool, error) {
+					v, err := f.fetch(ctx, "")
+					return v == "dirty", err
+				}))
+			}
+		})
+	}, 400, 600)
+	defer tt.Close()
+	r.Push("/edit")
+	tt.Frame()
+	r.Push("/picker")
+	tt.Frame()
+	if got := s.last(); len(got) != 3 || got[1].PreventPop {
+		t.Fatalf("pending editor: %+v", got)
+	}
+	land(t, tt, f.next(t), fetchReply{v: "dirty"})
+	if got := s.last(); !got[1].PreventPop || got[2].PreventPop {
+		t.Errorf("loaded editor: %+v", got)
+	}
+}
+
+func TestRouterSystemStackPreventPopLifetime(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	show := NewSignal(false)
+	dirty := NewSignal(true)
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit") {
+				Show(show, func() { rt.PreventPop(NewMemo(dirty.Get)) })
+			} else {
+				rt.PreventPop(func() bool { return dirty.Get() })
+			}
+		})
+	}, 400, 600)
+	r.Push("/edit")
+	tt.Frame()
+	show.Set(true)
+	tt.Frame()
+	if !s.last()[1].PreventPop {
+		t.Error("showing the editor did not protect it")
+	}
+	show.Set(false)
+	tt.Frame()
+	if s.last()[1].PreventPop {
+		t.Error("the hidden editor still prevents going back")
+	}
+	for i := range keptPages + 2 {
+		r.Push("/" + strconv.Itoa(i))
+		tt.Frame()
+	}
+	if got := tt.DisposedMemos(); len(got) != 0 {
+		t.Errorf("stack still reads a disposed binding: %v", got)
+	}
+}
+
+func TestRouterSystemStackDropProtectedView(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	show := NewSignal(true)
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit/{rest...}") {
+				Show(show, func() { rt.View(func(inner *Route) { inner.PreventPop(true) }) })
+			}
+		})
+	}, 400, 600)
+	r.Push("/edit/note")
+	tt.Frame()
+	if !s.last()[1].PreventPop {
+		t.Fatal("the nested editor did not prevent going back")
+	}
+	show.Set(false)
+	tt.Frame()
+	if s.last()[1].PreventPop {
+		t.Error("the removed view still prevents going back")
+	}
+}
+
+func TestRouterSystemStackReplacedRouter(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	first := NewSignal(true)
+	var attempts int
+	view := func() {
+		r := NewRouter("/")
+		r.SystemStack = true
+		r.Push("/edit")
+		r.View(func(rt *Route) {
+			rt.PreventPop(true)
+			rt.OnPopAttempt(func() { attempts++ })
+		})
+	}
+	tt := phoneTester(s, func() { Show(first, view, view) }, 400, 600)
+	tap := platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: s.last()[1].Key}
+	first.Set(false)
+	tt.Frame()
+	tt.send(tap)
+	if attempts != 0 {
+		t.Error("the new editor received a tap from the previous router")
+	}
+	tap.ID = s.last()[1].Key
+	tt.send(tap)
+	if attempts != 1 {
+		t.Errorf("got %d attempts, want one from the current editor", attempts)
 	}
 }
 

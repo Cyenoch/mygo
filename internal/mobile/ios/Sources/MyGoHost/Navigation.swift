@@ -315,9 +315,11 @@ final class Navigation: NSObject, UINavigationControllerDelegate, UITabBarContro
     private func updatePopGestures(_ nav: UINavigationController) {
         let enabled = nav.viewControllers.count > 1 && nav.topViewController?.navigationItem.backAction == nil
         nav.interactivePopGestureRecognizer?.isEnabled = enabled
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             nav.interactiveContentPopGestureRecognizer?.isEnabled = enabled
         }
+        #endif
     }
 
     func navigationController(_ nav: UINavigationController, didShow vc: UIViewController, animated: Bool) {
@@ -525,7 +527,7 @@ final class Navigation: NSObject, UINavigationControllerDelegate, UITabBarContro
     func tabBarController(_ tbc: UITabBarController, shouldSelect vc: UIViewController) -> Bool {
         // Tapping the selected tab again would pop its stack to the root.
         guard vc === tbc.selectedViewController, let nav = vc as? UINavigationController else { return true }
-        return nav.topViewController?.navigationItem.backAction == nil
+        return nav.viewControllers.allSatisfy { $0.navigationItem.backAction == nil }
     }
 
     func tabBarController(_ tbc: UITabBarController, didSelect vc: UIViewController) {
