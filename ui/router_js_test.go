@@ -10,11 +10,118 @@ import (
 	"testing"
 )
 
+func TestRouterBrowserLocation(t *testing.T) {
+	u := js.Global().Get("URL").New("https://example.com/app/auth/callback?code=a%2Bb&state=ok#/notes/42")
+	r := NewRouter("/")
+	r.Replace(r.browserLocation(u))
+	if r.Location() != "/notes/42" || r.browserURL() != "#/notes/42" {
+		t.Fatalf("fragment: %q at %q", r.Location(), r.browserURL())
+	}
+	r.HistoryMode, r.BasePath = HistoryPath, "app/"
+	r.Replace(r.browserLocation(u))
+	if r.Path() != "/auth/callback" || r.Query("code") != "a+b" || r.Query("state") != "ok" {
+		t.Fatalf("callback: %q", r.Location())
+	}
+	r.Push("edit")
+	r.Push("?tab=2")
+	if got := r.browserURL(); got != "/app/auth/edit?tab=2" {
+		t.Errorf("relative navigation: %q", got)
+	}
+	r.Back()
+	r.Back()
+	if got := r.browserURL(); got != "/app/auth/callback?code=a%2Bb&state=ok" {
+		t.Errorf("back: %q", got)
+	}
+}
+
+func TestRouterBrowserQuery(t *testing.T) {
+	fb, r, h := routerInBrowserMode(t, HistoryPath, "", "/start")
+	r.Push("/search?name=O'Reilly&code=a%2Bb%26c&title=Go UI")
+	u := js.Global().Get("URL").New(r.browserURL(), "https://example.com")
+	r.Push("/more")
+	fb.visit(h, -1)
+	if got := r.browserLocation(u); got != r.Location() {
+		t.Fatalf("browserLocation %q != router location %q", got, r.Location())
+	}
+	if r.Query("name") != "O'Reilly" || r.Query("code") != "a+b&c" || r.Query("title") != "Go UI" {
+		t.Fatalf("search after browser back: %q", r.Location())
+	}
+	r.Back()
+	fb.settle(h)
+	inStep(t, fb, r, h)
+	if r.Location() != "/start" {
+		t.Errorf("router back after browser back: %q", r.Location())
+	}
+}
+
+// A query the browser escapes is still the entry's as the browser goes back
+// to it in the fragment too.
+func TestRouterBrowserFragmentQuery(t *testing.T) {
+	fb, r, h := routerInBrowserMode(t, HistoryHash, "", "/start")
+	r.Push("/search?name=O'Reilly&title=Go UI")
+	u := js.Global().Get("URL").New(r.browserURL(), "https://example.com")
+	r.Push("/more")
+	fb.visit(h, -1)
+	if got := r.browserLocation(u); got != r.Location() {
+		t.Fatalf("browserLocation %q != router location %q", got, r.Location())
+	}
+	if r.Query("name") != "O'Reilly" || r.Query("title") != "Go UI" || !r.CanGoBack() || !r.CanGoForward() {
+		t.Fatalf("after browser back: %q, back %v, forward %v", r.Location(), r.CanGoBack(), r.CanGoForward())
+	}
+}
+
+// The app opened at its root shows the router's own first page, as without
+// a fragment, and "/" where the router went there itself.
+func TestRouterBrowserFirstLocation(t *testing.T) {
+	entry := js.ValueOf(map[string]any{stateKey: 3})
+	for _, tc := range []struct {
+		url   string
+		state js.Value
+		want  string
+	}{
+		{"/app/", js.Null(), "/notes"},
+		{"/app", js.Null(), "/notes"},
+		{"/app/", entry, "/"},
+		{"/app/?code=1", js.Null(), "/?code=1"},
+		{"/app/settings", js.Null(), "/settings"},
+	} {
+		r := NewRouter("/notes")
+		r.HistoryMode, r.BasePath = HistoryPath, "/app"
+		u := js.Global().Get("URL").New(tc.url, "https://example.com")
+		if got := r.firstLocation(u, tc.state); got != tc.want {
+			t.Errorf("at %s: got %q, want %q", tc.url, got, tc.want)
+		}
+	}
+	r := NewRouter("/notes")
+	if got := r.firstLocation(js.Global().Get("URL").New("https://example.com/app/"), js.Null()); got != "" {
+		t.Errorf("without a fragment: got %q", got)
+	}
+}
+
+func TestRouterBasePath(t *testing.T) {
+	for _, tc := range []struct{ base, path, want string }{
+		{"", "/notes/a%2Fb", "/notes/a%2Fb"},
+		{"/", "/notes", "/notes"},
+		{"/app/", "/app", "/"},
+		{"app", "/app/", "/"},
+		{"/app", "/apple/42", "/apple/42"},
+		{"/app", "/%61pp/auth/callback", "/auth/callback"},
+		{"/app", "/%61pp/notes/a%2fb", "/notes/a%2Fb"},
+		{"my app", "/my%20app/42", "/42"},
+	} {
+		r := &Router{HistoryMode: HistoryPath, BasePath: tc.base}
+		u := js.Global().Get("URL").New("https://example.com" + tc.path + "?q=1")
+		if got := r.browserLocation(u); got != tc.want+"?q=1" {
+			t.Errorf("base %q, path %q: got %q", tc.base, tc.path, got)
+		}
+	}
+}
+
 // A browser's history in memory, whose go waits for settle, as browsers go
 // through theirs later.
 type fakeBrowserEntry struct {
 	state any
-	hash  string
+	url   string
 }
 
 type fakeBrowser struct {
@@ -28,24 +135,33 @@ type fakeBrowser struct {
 	later func()
 }
 
-func installFakeBrowser(t *testing.T, initialHash string) *fakeBrowser {
+func normalizeFakeURL(raw, base string) string {
+	u := js.Global().Get("URL").New(raw, "https://example.com"+base)
+	return u.Get("pathname").String() + u.Get("search").String() + u.Get("hash").String()
+}
+
+func installFakeBrowser(t *testing.T, initialURL string) *fakeBrowser {
 	t.Helper()
 	fb := &fakeBrowser{
-		entries: []fakeBrowserEntry{{state: js.Null(), hash: initialHash}},
+		entries: []fakeBrowserEntry{{state: js.Null(), url: normalizeFakeURL(initialURL, "/")}},
 	}
 	g := js.Global()
 	prevHistory := g.Get("history")
 	prevLocation := g.Get("location")
+	prevTop := g.Get("top")
+	prevSelf := g.Get("self")
+	prevAddListener := g.Get("addEventListener")
 
 	loc := g.Get("Object").New()
-	loc.Set("hash", initialHash)
-
 	hist := g.Get("Object").New()
-	hist.Set("state", js.Null())
+	addFn := js.FuncOf(func(js.Value, []js.Value) any { return nil })
 
 	syncBrowser := func() {
 		cur := fb.entries[fb.at]
-		loc.Set("hash", cur.hash)
+		u := g.Get("URL").New(cur.url, "https://example.com")
+		loc.Set("pathname", u.Get("pathname"))
+		loc.Set("search", u.Get("search"))
+		loc.Set("hash", u.Get("hash"))
 		hist.Set("state", cur.state)
 		hist.Set("length", len(fb.entries))
 	}
@@ -53,8 +169,8 @@ func installFakeBrowser(t *testing.T, initialHash string) *fakeBrowser {
 
 	var pushFn, repFn, goFn js.Func
 	pushFn = js.FuncOf(func(_ js.Value, args []js.Value) any {
-		st, hash := args[0], args[2].String()
-		fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: st, hash: hash})
+		st, u := args[0], normalizeFakeURL(args[2].String(), fb.entries[fb.at].url)
+		fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: st, url: u})
 		if n := len(fb.entries) - fb.max; fb.max > 0 && n > 0 {
 			fb.entries = fb.entries[n:]
 		}
@@ -63,8 +179,8 @@ func installFakeBrowser(t *testing.T, initialHash string) *fakeBrowser {
 		return nil
 	})
 	repFn = js.FuncOf(func(_ js.Value, args []js.Value) any {
-		st, hash := args[0], args[2].String()
-		fb.entries[fb.at] = fakeBrowserEntry{state: st, hash: hash}
+		st, u := args[0], normalizeFakeURL(args[2].String(), fb.entries[fb.at].url)
+		fb.entries[fb.at] = fakeBrowserEntry{state: st, url: u}
 		syncBrowser()
 		return nil
 	})
@@ -80,10 +196,17 @@ func installFakeBrowser(t *testing.T, initialHash string) *fakeBrowser {
 	hist.Set("go", goFn)
 	g.Set("history", hist)
 	g.Set("location", loc)
+	g.Set("top", g)
+	g.Set("self", g)
+	g.Set("addEventListener", addFn)
 
 	t.Cleanup(func() {
 		g.Set("history", prevHistory)
 		g.Set("location", prevLocation)
+		g.Set("top", prevTop)
+		g.Set("self", prevSelf)
+		g.Set("addEventListener", prevAddListener)
+		addFn.Release()
 		pushFn.Release()
 		repFn.Release()
 		goFn.Release()
@@ -99,9 +222,13 @@ func (fb *fakeBrowser) goTo(h *tabHistory, d int) {
 	}
 	fb.at, fb.later = at, nil
 	cur := fb.entries[at]
-	js.Global().Get("location").Set("hash", cur.hash)
+	u := js.Global().Get("URL").New(cur.url, "https://example.com")
+	loc := js.Global().Get("location")
+	loc.Set("pathname", u.Get("pathname"))
+	loc.Set("search", u.Get("search"))
+	loc.Set("hash", u.Get("hash"))
 	js.Global().Get("history").Set("state", cur.state)
-	h.popped(historyState(), fragment())
+	h.popped(historyState(), h.r.browserLocation(loc))
 }
 
 // settle has the browser go where it was asked to.
@@ -130,20 +257,26 @@ func (fb *fakeBrowser) visit(h *tabHistory, d int) {
 
 // typed goes to a location typed into the address bar.
 func (fb *fakeBrowser) typed(h *tabHistory, loc string) {
-	fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: js.Null(), hash: "#" + loc})
+	u := normalizeFakeURL(h.r.browserURLFor(loc), fb.entries[fb.at].url)
+	fb.entries = append(fb.entries[:fb.at+1], fakeBrowserEntry{state: js.Null(), url: u})
 	js.Global().Get("history").Set("length", len(fb.entries))
 	fb.goTo(h, 1)
 }
 
-// routerInBrowser returns a router that went to locs, following a browser.
-func routerInBrowser(t *testing.T, locs ...string) (*fakeBrowser, *Router, *tabHistory) {
+func routerInBrowserMode(t *testing.T, mode HistoryMode, basePath string, locs ...string) (*fakeBrowser, *Router, *tabHistory) {
 	t.Helper()
-	fb := installFakeBrowser(t, "#"+locs[0])
 	r := NewRouter(locs[0])
+	r.HistoryMode, r.BasePath = mode, basePath
+	fb := installFakeBrowser(t, r.browserURLFor(locs[0]))
 	h := &tabHistory{r: r, later: func(fn func()) { fb.later = fn }}
 	prev := browserHistory
 	browserHistory = h
-	t.Cleanup(func() { browserHistory = prev })
+	t.Cleanup(func() {
+		browserHistory = prev
+		if !h.popstate.IsUndefined() {
+			h.popstate.Release()
+		}
+	})
 	h.sync()
 	for _, loc := range locs[1:] {
 		r.Push(loc)
@@ -151,11 +284,22 @@ func routerInBrowser(t *testing.T, locs ...string) (*fakeBrowser, *Router, *tabH
 	return fb, r, h
 }
 
+// routerInBrowser returns a router that went to locs, following a browser.
+func routerInBrowser(t *testing.T, locs ...string) (*fakeBrowser, *Router, *tabHistory) {
+	t.Helper()
+	return routerInBrowserMode(t, HistoryHash, "", locs...)
+}
+
 // reload has a new router follow the browser where it is.
 func (fb *fakeBrowser) reload(h *tabHistory) *Router {
-	r := NewRouter(fragment())
-	n, _ := entryNumber(historyState())
-	r.base = n
+	r := NewRouter("/")
+	r.HistoryMode, r.BasePath = h.r.HistoryMode, h.r.BasePath
+	state := historyState()
+	if loc := r.firstLocation(js.Global().Get("location"), state); loc != "" {
+		r.Replace(loc)
+	}
+	n, _ := entryNumber(state)
+	r.base = max(0, n-r.at)
 	*h = tabHistory{r: r, at: n, last: n, later: h.later}
 	h.sync()
 	return r
@@ -165,18 +309,18 @@ func (fb *fakeBrowser) reload(h *tabHistory) *Router {
 // history.
 func inStep(t *testing.T, fb *fakeBrowser, r *Router, h *tabHistory) {
 	t.Helper()
-	var hashes, locs []string
+	var urls, locs []string
 	for _, e := range fb.entries {
-		hashes = append(hashes, e.hash)
+		urls = append(urls, e.url)
 	}
 	for _, e := range r.entries {
-		locs = append(locs, "#"+e.loc)
+		locs = append(locs, normalizeFakeURL(r.browserURLFor(e.loc), "/"))
 	}
 	n, ok := entryNumber(historyState())
 	first := fb.at - r.at
-	if !ok || n != r.base+r.at || h.going || len(fb.pendingGo) > 0 || first < 0 || first+len(locs) > len(hashes) ||
-		!slices.Equal(hashes[first:first+len(locs)], locs) {
-		t.Fatalf("browser at %d of %q, entry %d; router at %d of %q, from %d; going %v", fb.at, hashes, n, r.at, locs, r.base, h.going)
+	if !ok || n != r.base+r.at || h.going || len(fb.pendingGo) > 0 || first < 0 || first+len(locs) > len(urls) ||
+		!slices.Equal(urls[first:first+len(locs)], locs) {
+		t.Fatalf("browser at %d of %q, entry %d; router at %d of %q, from %d; going %v", fb.at, urls, n, r.at, locs, r.base, h.going)
 	}
 }
 
@@ -269,6 +413,167 @@ func TestRouterJSBeforeNavigate(t *testing.T) {
 	}
 }
 
+func TestRouterJSPathBeforeNavigate(t *testing.T) {
+	// Opening at BasePath root uses NewRouter's page without asking BeforeNavigate,
+	// whereas opening at a sub-route asks BeforeNavigate as NavigateReplace.
+	claimWithURL := func(t *testing.T, initialURL, start string, guard func(*Router, NavigationEvent) bool) (*fakeBrowser, *Router, *tabHistory) {
+		t.Helper()
+		fb := installFakeBrowser(t, initialURL)
+		r := NewRouter(start)
+		r.HistoryMode, r.BasePath = HistoryPath, "/app/"
+		if guard != nil {
+			r.BeforeNavigate = func(ev NavigationEvent) bool { return guard(r, ev) }
+		}
+		h := &tabHistory{}
+		prev := browserHistory
+		browserHistory = h
+		t.Cleanup(func() {
+			browserHistory = prev
+			if !h.popstate.IsUndefined() {
+				h.popstate.Release()
+			}
+		})
+		w := &windowHost{}
+		e := &engine{host: w}
+		h.claim(r, e)
+		h.later = func(fn func()) { fb.later = fn }
+		return fb, r, h
+	}
+
+	var rootCalls int
+	fb, r, h := claimWithURL(t, "/app/", "/notes", func(*Router, NavigationEvent) bool {
+		rootCalls++
+		return true
+	})
+	fb.settle(h)
+	inStep(t, fb, r, h)
+	if rootCalls != 0 || r.Location() != "/notes" || fb.entries[0].url != "/app/notes" {
+		t.Fatalf("open root: calls=%d loc=%q url=%q", rootCalls, r.Location(), fb.entries[0].url)
+	}
+
+	var openEvents []NavigationEvent
+	fb, r, h = claimWithURL(t, "/app/admin?tab=users", "/notes", func(rt *Router, ev NavigationEvent) bool {
+		openEvents = append(openEvents, ev)
+		rt.Push("/login")
+		return false
+	})
+	fb.settle(h)
+	inStep(t, fb, r, h)
+	if !slices.Equal(openEvents, []NavigationEvent{{"/notes", "/admin?tab=users", NavigateReplace}}) {
+		t.Fatalf("open sub-route events: %+v", openEvents)
+	}
+	if r.Location() != "/login" || fb.entries[fb.at].url != "/app/login" || len(fb.entries) != 2 {
+		t.Fatalf("open sub-route redirect: loc=%q entries=%v", r.Location(), fb.entries)
+	}
+
+	// Browser history traversal under HistoryPath + BasePath + escaped query + reload.
+	fb, r, h = routerInBrowserMode(t, HistoryPath, "/app", "/start")
+	r.Push("/search?name=O'Reilly&code=a%2Bb%26c&title=Go UI")
+	r.Push("/more")
+	var asked []NavigationEvent
+	allow := false
+	guard := func(ev NavigationEvent) bool { asked = append(asked, ev); return allow }
+	r.BeforeNavigate = guard
+	expect := func(what, at, wantURL string, want ...NavigationEvent) {
+		t.Helper()
+		fb.settle(h)
+		inStep(t, fb, r, h)
+		if r.Location() != at || fb.entries[fb.at].url != wantURL || !slices.Equal(asked, want) {
+			t.Fatalf("%s: at %q (%q), asked %+v; want %q (%q), %+v",
+				what, r.Location(), fb.entries[fb.at].url, asked, at, wantURL, want)
+		}
+		asked = nil
+	}
+
+	wantSearch := "/search?name=O%27Reilly&code=a%2Bb%26c&title=Go%20UI"
+	fb.goTo(h, -1)
+	expect("blocked query back", "/more", "/app/more", NavigationEvent{"/more", wantSearch, NavigateBack})
+	allow = true
+	fb.goTo(h, -1)
+	expect("allowed query back", wantSearch, "/app"+wantSearch, NavigationEvent{"/more", wantSearch, NavigateBack})
+	if r.Query("name") != "O'Reilly" || r.Query("code") != "a+b&c" || r.Query("title") != "Go UI" {
+		t.Fatalf("query params after back: %q", r.Location())
+	}
+	allow = false
+	fb.typed(h, "/typed?tab=2")
+	expect("blocked typed", wantSearch, "/app"+wantSearch, NavigationEvent{wantSearch, "/typed?tab=2", NavigatePush})
+	r = fb.reload(h)
+	r.BeforeNavigate = guard
+	fb.goTo(h, -1)
+	expect("blocked back after reload", wantSearch, "/app"+wantSearch, NavigationEvent{wantSearch, "/start", NavigateBack})
+	allow = true
+	fb.goTo(h, 1)
+	expect("allowed forward after reload", "/more", "/app/more", NavigationEvent{wantSearch, "/more", NavigateForward})
+
+	// Reloading at "/" (when state is numbered) asks BeforeNavigate for "/".
+	fbReload := installFakeBrowser(t, "/app/")
+	fbReload.entries[0].state = js.ValueOf(map[string]any{stateKey: 3})
+	js.Global().Get("history").Set("state", fbReload.entries[0].state)
+	var reloadEvents []NavigationEvent
+	rReload := NewRouter("/notes")
+	rReload.HistoryMode, rReload.BasePath = HistoryPath, "/app/"
+	rReload.BeforeNavigate = func(ev NavigationEvent) bool {
+		reloadEvents = append(reloadEvents, ev)
+		return false
+	}
+	hReload := &tabHistory{}
+	prev := browserHistory
+	browserHistory = hReload
+	t.Cleanup(func() {
+		browserHistory = prev
+		if !hReload.popstate.IsUndefined() {
+			hReload.popstate.Release()
+		}
+	})
+	hReload.claim(rReload, &engine{host: &windowHost{}})
+	if !slices.Equal(reloadEvents, []NavigationEvent{{"/notes", "/", NavigateReplace}}) {
+		t.Fatalf("reload at root events: %+v", reloadEvents)
+	}
+	if rReload.Location() != "/notes" || fbReload.entries[0].url != "/app/notes" {
+		t.Fatalf("reload at root vetoed: loc=%q url=%q", rReload.Location(), fbReload.entries[0].url)
+	}
+}
+
+func TestRouterJSHistoryMemory(t *testing.T) {
+	fb := installFakeBrowser(t, "/app/initial")
+	r1 := NewRouter("/mem")
+	r1.HistoryMode = HistoryMemory
+	var calls int
+	r1.BeforeNavigate = func(NavigationEvent) bool {
+		calls++
+		return calls > 1
+	}
+	h := &tabHistory{later: func(fn func()) { fb.later = fn }}
+	prev := browserHistory
+	browserHistory = h
+	t.Cleanup(func() {
+		browserHistory = prev
+		if !h.popstate.IsUndefined() {
+			h.popstate.Release()
+		}
+	})
+	e := &engine{host: &windowHost{}}
+	h.claim(r1, e)
+	if h.r != nil || fb.entries[0].url != "/app/initial" {
+		t.Fatalf("HistoryMemory claimed tab history: h.r=%v entries=%v", h.r, fb.entries)
+	}
+	r1.Push("/blocked")
+	if r1.Location() != "/mem" {
+		t.Fatalf("HistoryMemory BeforeNavigate did not block: %q", r1.Location())
+	}
+	r1.Push("/allowed")
+	if r1.Location() != "/allowed" || fb.entries[0].url != "/app/initial" || len(fb.entries) != 1 {
+		t.Fatalf("HistoryMemory mutated browser: loc=%q entries=%v", r1.Location(), fb.entries)
+	}
+	// A subsequent path-mode router can still claim the tab's history.
+	r2 := NewRouter("/home")
+	r2.HistoryMode, r2.BasePath = HistoryPath, "/app"
+	h.claim(r2, e)
+	if h.r != r2 || r2.Location() != "/initial" || fb.entries[0].url != "/app/initial" {
+		t.Fatalf("second router claim: h.r=%v loc=%q entries=%v", h.r, r2.Location(), fb.entries)
+	}
+}
+
 // A browser keeping fewer entries than the router stays where it is.
 func TestRouterJSShortHistory(t *testing.T) {
 	fb, r, h := routerInBrowser(t, "/a")
@@ -278,61 +583,73 @@ func TestRouterJSShortHistory(t *testing.T) {
 	}
 	r.Go(-20)
 	fb.settle(h)
-	if r.Location() != "/a" || fragment() != "/a" || h.going {
-		t.Fatalf("router at %s, browser at %s, going %v", r.Location(), fragment(), h.going)
+	if r.Location() != "/a" || r.browserLocation(js.Global().Get("location")) != "/a" || h.going {
+		t.Fatalf("router at %s, browser at %s, going %v", r.Location(), r.browserLocation(js.Global().Get("location")), h.going)
 	}
 	r.Push("/x")
 	fb.settle(h)
-	if fragment() != "/x" {
-		t.Fatalf("browser at %s", fragment())
+	if got := r.browserLocation(js.Global().Get("location")); got != "/x" {
+		t.Fatalf("browser at %s", got)
 	}
 }
 
 // Whatever the app, its guard and the browser's user do, in whatever
 // order, the browser ends up where the router is.
 func TestRouterJSRandom(t *testing.T) {
-	for seed := range uint64(3000) {
-		rnd := rand.New(rand.NewPCG(seed, 0))
-		fb, r, h := routerInBrowser(t, "/0", "/1", "/2")
-		page := 2
-		move := func() {
-			switch page++; rnd.IntN(4) {
-			case 0, 1:
-				r.Push(fmt.Sprintf("/%d", page))
-			case 2:
-				r.Replace(fmt.Sprintf("/%d", page))
-			default:
-				r.Go(rnd.IntN(7) - 3)
-			}
-		}
-		guard := func(NavigationEvent) bool {
-			for range rnd.IntN(3) {
-				move()
-			}
-			return rnd.IntN(2) == 0
-		}
-		r.BeforeNavigate = guard
-		for range 12 {
-			switch rnd.IntN(8) {
-			case 0, 1, 2:
-				move()
-			case 3, 4:
-				fb.goTo(h, rnd.IntN(7)-3)
-			case 5:
-				page++
-				fb.typed(h, fmt.Sprintf("/typed%d", page))
-			case 6:
-				fb.settle(h)
-			default:
+	for _, tc := range []struct {
+		name  string
+		mode  HistoryMode
+		base  string
+		seeds uint64
+	}{
+		{"hash", HistoryHash, "", 3000},
+		{"path", HistoryPath, "/app", 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for seed := range tc.seeds {
+				rnd := rand.New(rand.NewPCG(seed, uint64(tc.mode)))
+				fb, r, h := routerInBrowserMode(t, tc.mode, tc.base, "/0", "/1", "/2")
+				page := 2
+				move := func() {
+					switch page++; rnd.IntN(4) {
+					case 0, 1:
+						r.Push(fmt.Sprintf("/%d", page))
+					case 2:
+						r.Replace(fmt.Sprintf("/%d", page))
+					default:
+						r.Go(rnd.IntN(7) - 3)
+					}
+				}
+				guard := func(NavigationEvent) bool {
+					for range rnd.IntN(3) {
+						move()
+					}
+					return rnd.IntN(2) == 0
+				}
+				r.BeforeNavigate = guard
+				for range 12 {
+					switch rnd.IntN(8) {
+					case 0, 1, 2:
+						move()
+					case 3, 4:
+						fb.goTo(h, rnd.IntN(7)-3)
+					case 5:
+						page++
+						fb.typed(h, fmt.Sprintf("/typed%d", page))
+					case 6:
+						fb.settle(h)
+					default:
+						fb.settle(h)
+						inStep(t, fb, r, h)
+						if rnd.IntN(3) == 0 {
+							r = fb.reload(h)
+							r.BeforeNavigate = guard
+						}
+					}
+				}
 				fb.settle(h)
 				inStep(t, fb, r, h)
-				if rnd.IntN(3) == 0 {
-					r = fb.reload(h)
-					r.BeforeNavigate = guard
-				}
 			}
-		}
-		fb.settle(h)
-		inStep(t, fb, r, h)
+		})
 	}
 }

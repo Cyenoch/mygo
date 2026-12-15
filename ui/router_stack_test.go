@@ -839,4 +839,57 @@ func TestRouterSystemStackBeforeNavigate(t *testing.T) {
 	if len(th.scrolls) <= scrollCount || th.scrolls[len(th.scrolls)-1] != 120 {
 		t.Fatalf("iOS blocked pop did not resend title scroll: %v (count before=%d)", th.scrolls, scrollCount)
 	}
+
+	// PreventPop runs before BeforeNavigate on user back attempts, then
+	// BeforeNavigate guards the pop once PreventPop is cleared.
+	for _, moves := range []bool{false, true} {
+		sh := &stackHost{can: true, moves: moves}
+		r := NewRouter("/")
+		r.SystemStack = true
+		dirty := NewSignal(true)
+		var attempts, guardCalls int
+		allow := true
+		r.BeforeNavigate = func(NavigationEvent) bool {
+			guardCalls++
+			return allow
+		}
+		tt := phoneTester(sh, func() {
+			r.View(func(rt *Route) {
+				switch {
+				case rt.Match("/"):
+					rt.Title("Home")
+				case rt.Match("/edit"):
+					rt.Title("Edit")
+					rt.PreventPop(dirty)
+					rt.OnPopAttempt(func() { attempts++ })
+				}
+			})
+		}, 400, 600)
+		r.Push("/edit")
+		tt.Frame()
+		guardCalls = 0
+		allow = false
+		if moves {
+			tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: r.current().key})
+		} else {
+			tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: 1})
+		}
+		if attempts != 1 || guardCalls != 0 || r.Path() != "/edit" {
+			tt.Close()
+			t.Fatalf("moves=%v with PreventPop: attempts=%d guardCalls=%d path=%q", moves, attempts, guardCalls, r.Path())
+		}
+		dirty.Set(false)
+		tt.Frame()
+		tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: 1})
+		if guardCalls != 1 || r.Path() != "/edit" {
+			tt.Close()
+			t.Fatalf("moves=%v blocked by BeforeNavigate: guardCalls=%d path=%q", moves, guardCalls, r.Path())
+		}
+		allow = true
+		tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: 1})
+		tt.Close()
+		if guardCalls != 2 || r.Path() != "/" {
+			t.Fatalf("moves=%v allowed after PreventPop cleared: guardCalls=%d path=%q", moves, guardCalls, r.Path())
+		}
+	}
 }
