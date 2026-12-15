@@ -638,6 +638,19 @@ func (r *Route) Param(name string) string {
 // reading Query follows them.
 func (r *Route) Query(name string) string { return queryOf(r.page.loc.Get(), name) }
 
+// Location returns the location (path and query) of the entry showing
+// the page, as "/notes/42?tag=a&tag=b". It is read as a signal is: the
+// same page shows the entries of its path with any query, and a binding
+// reading Location follows them without following other pages of the
+// router.
+func (r *Route) Location() string { return r.page.loc.Get() }
+
+// Active reports whether the page is currently shown by the router,
+// including through any enclosing layouts. It is read as a signal is:
+// a binding or effect reading Active runs again as the page becomes
+// active or goes into the history cache.
+func (r *Route) Active() bool { return r.page.active.Get() }
+
 // Title names the page: a string, or a function, signal or memo giving
 // one. Router.Title returns it, BackButton and ForwardButton list it, and
 // assistive technology reads it as the page's name. Inside a layout, the
@@ -778,6 +791,7 @@ type routePage struct {
 	owner    *reactive.Owner
 	loc      *reactive.Signal[string]
 	title    *reactive.Signal[string]
+	active   *reactive.Signal[bool]
 	focus    nodeID
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
@@ -878,21 +892,32 @@ func newRouteView(c *Context, r *Router, box Element, parent *Route, fn func(*Ro
 	})
 	reactive.NewEffect(func() {
 		r.track()
-		reactive.Untrack(func() struct{} { v.showPage(); return struct{}{} })
+		parentActive := true
+		if v.parent != nil {
+			cur := r.current()
+			if len(cur.pages) < v.level || cur.pages[v.level-1] != v.parent.page.id || !v.parent.page.active.Get() {
+				parentActive = false
+			}
+		}
+		reactive.Untrack(func() struct{} { v.showPage(parentActive); return struct{}{} })
 	})
 }
 
-// showPage follows the current entry while the view's layout shows.
+// showPage follows the current entry while the view's layout shows and is active.
 // Naming this update would make the linker keep it through tipper.update
 // in apps with touch input but no router.
-func (v *routeView) showPage() {
+func (v *routeView) showPage(parentActive bool) {
 	r, e := v.r, v.c.e
 	cur := r.current()
-	if v.parent != nil && (len(cur.pages) < v.level || cur.pages[v.level-1] != v.parent.page.id) {
+	if !parentActive {
+		if old := v.pages[v.shown]; old != nil {
+			v.deactivate(old)
+		}
 		return
 	}
 	id := r.pageAt(cur, v.level)
 	if pg := v.pages[id]; pg != nil && id == v.shown {
+		pg.active.Set(true)
 		pg.loc.Set(cur.loc)
 		return
 	}
@@ -919,11 +944,15 @@ func (v *routeView) showPage() {
 	if old != nil {
 		from = old.loc.Peek()
 	}
+	if old != nil {
+		v.deactivate(old)
+	}
 	pg := v.pages[id]
 	if pg == nil {
-		pg = v.make(id, cur)
+		pg = v.make(id, cur, true)
 	} else {
 		pg.loc.Set(cur.loc)
+		pg.active.Set(true)
 		pg.frame.Hidden(false)
 	}
 	if old != nil && !v.transition(old, pg, from, cur.loc, swiped) {
@@ -961,11 +990,28 @@ func (v *routeView) showPage() {
 	}
 }
 
+// deactivate marks pg and any active child Route.View pages inside it inactive.
+func (v *routeView) deactivate(pg *routePage) {
+	if !pg.active.Peek() {
+		return
+	}
+	pg.active.Set(false)
+	for _, child := range v.r.views {
+		if child.parent != nil && child.parent.page == pg {
+			if cpg := child.pages[child.shown]; cpg != nil {
+				child.deactivate(cpg)
+			}
+		}
+	}
+}
+
 // make makes the page id, showing entry cur.
-func (v *routeView) make(id uint64, cur *routeEntry) *routePage {
+func (v *routeView) make(id uint64, cur *routeEntry, active bool) *routePage {
 	r, c, e := v.r, v.c, v.c.e
 	pg := &routePage{id: id, view: v, owner: reactive.NewRoot(),
-		loc: reactive.NewSignal(cur.loc).OwnedWrite(), title: reactive.NewSignal("").OwnedWrite()}
+		loc:    reactive.NewSignal(cur.loc).OwnedWrite(),
+		title:  reactive.NewSignal("").OwnedWrite(),
+		active: reactive.NewSignal(active).OwnedWrite()}
 	route := &Route{router: r, page: pg, view: v, level: v.level, rest: -1}
 	if p := v.parent; p != nil {
 		route.offset = p.offset + p.rest
@@ -1290,6 +1336,7 @@ func (v *routeView) keep(cur *routeEntry) {
 // drop removes a page and what it made.
 func (v *routeView) drop(pg *routePage) {
 	pg.owner.Dispose()
+	pg.active.Set(false)
 	if pg.frame.Valid() {
 		e := v.c.e
 		e.setSlideLayer(pg.frame.id, false, false)
