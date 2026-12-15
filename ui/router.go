@@ -575,6 +575,21 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 	bindBool(v, func(on bool) { r.page.hideTabs = on })
 }
 
+// PreventPop keeps the user from going back from this page in an iOS
+// SystemStack while v is true. It takes a bool, or a function, signal or
+// memo giving one. The swipe back is disabled and the navigation bar's
+// back button calls OnPopAttempt. The router can still go Back itself.
+// It has no effect on the first page or on other platforms.
+func (r *Route) PreventPop[V BoolValue](v V) {
+	r.page.preventPop, _ = boolReader(v)
+}
+
+// OnPopAttempt calls fn when the user taps the back button while PreventPop
+// is true. For example, ask whether to discard edits and call Router.Back
+// if the user agrees. In a layout the innermost page preventing the pop
+// gets the tap.
+func (r *Route) OnPopAttempt(fn func()) { r.page.onPopAttempt = fn }
+
 // Page returns the element holding the page, a column filling the router,
 // for its style.
 func (r *Route) Page() Element { return r.page.el }
@@ -640,7 +655,9 @@ type routePage struct {
 	focus    nodeID
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
-	hideTabs bool
+	hideTabs     bool
+	preventPop   func() bool
+	onPopAttempt func()
 }
 
 // pageStyle returns the style of the element holding a page.

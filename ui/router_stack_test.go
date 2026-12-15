@@ -239,6 +239,67 @@ func TestRouterSystemStackHideTabs(t *testing.T) {
 	}
 }
 
+func TestRouterSystemStackPreventPop(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	dirty := NewSignal(false)
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/edit") {
+				rt.PreventPop(dirty)
+			} else {
+				rt.PreventPop(true)
+			}
+		})
+	}, 400, 600)
+	r.Push("/edit")
+	tt.Frame()
+	if s.last()[0].PreventPop || s.last()[1].PreventPop {
+		t.Fatalf("root and clean editor: %+v", s.last())
+	}
+	key := s.last()[1].Key
+	dirty.Set(true)
+	tt.Frame()
+	if sc := s.last()[1]; !sc.PreventPop || sc.Key != key {
+		t.Fatalf("dirty editor: %+v", sc)
+	}
+	dirty.Set(false)
+	tt.Frame()
+	if sc := s.last()[1]; sc.PreventPop || sc.Key != key {
+		t.Errorf("saved editor: %+v", sc)
+	}
+}
+
+func TestRouterSystemStackPopAttempt(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	var attempts []string
+	tt := phoneTester(s, func() {
+		r.View(func(rt *Route) {
+			rt.PreventPop(true)
+			rt.OnPopAttempt(func() { attempts = append(attempts, rt.Path()) })
+		})
+	}, 400, 600)
+	r.Push("/one")
+	tt.Frame()
+	r.Push("/two")
+	tt.Frame()
+	tap := platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: s.last()[2].Key}
+	tt.send(tap)
+	if r.Path() != "/two" || !slices.Equal(attempts, []string{"/two"}) {
+		t.Fatalf("back button: at %s, attempts %v", r.Path(), attempts)
+	}
+	// The app confirms. A second tap already on its way belongs to /two.
+	r.Back()
+	tt.Frame()
+	tt.send(tap)
+	if r.Path() != "/one" || !s.last()[1].PreventPop || len(attempts) != 1 {
+		t.Errorf("after confirmation: at %s, stack %+v, attempts %v", r.Path(), s.last(), attempts)
+	}
+}
+
 // Where the system shows the bar but leaves the pages to the content, as on
 // Android, the router slides them and takes the system's back gesture.
 func TestRouterSystemStackStill(t *testing.T) {
