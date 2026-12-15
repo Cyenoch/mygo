@@ -139,10 +139,14 @@ final class RouteController: ScreenController {
 
     func setPreventPop(_ prevent: Bool) {
         guard prevent != (navigationItem.backAction != nil) else { return }
-        navigationItem.backAction = prevent ? UIAction { [weak self] _ in
-            guard let self, navigationController?.topViewController === self else { return }
-            Go.send(Event.stackPopAttempt(id: window.id, key: key))
-        } : nil
+        navigationItem.backAction = prevent ? UIAction { [weak self] _ in self?.popAttempted() } : nil
+    }
+
+    /// popAttempted tells Go that the user would leave this screen, shown
+    /// and preventing it.
+    func popAttempted() {
+        guard navigationItem.backAction != nil, navigationController?.topViewController === self else { return }
+        Go.send(Event.stackPopAttempt(id: window.id, key: key))
     }
 
     init(_ w: HostWindow, key: String, title: String, hideTabs: Bool = false) {
@@ -161,6 +165,29 @@ final class RouteController: ScreenController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(false, animated: animated)
+    }
+}
+
+/// A stack of screens, which keeps those that prevent their pop from what
+/// UIKit pops itself: the menu of screens the back button shows when held
+/// goes past its backAction.
+final class StackController: UINavigationController {
+    override func popToViewController(_ vc: UIViewController, animated: Bool) -> [UIViewController]? {
+        if let i = viewControllers.firstIndex(of: vc), prevents(past: i) { return nil }
+        return super.popToViewController(vc, animated: animated)
+    }
+
+    /// prevents reports whether a screen above the i-th prevents its pop,
+    /// and tells the one shown of the attempt.
+    private func prevents(past i: Int) -> Bool {
+        guard viewControllers[(i + 1)...].contains(where: { $0.navigationItem.backAction != nil }) else { return false }
+        (topViewController as? RouteController)?.popAttempted()
+        return true
+    }
+
+    /// leave pops to vc for the app, which no screen prevents.
+    func leave(to vc: UIViewController, animated: Bool) {
+        super.popToViewController(vc, animated: animated)
     }
 }
 
@@ -216,7 +243,7 @@ final class Navigation: NSObject, UINavigationControllerDelegate, UITabBarContro
     }
 
     private func stack(_ root: UIViewController) -> UINavigationController {
-        let nav = UINavigationController(rootViewController: root)
+        let nav = StackController(rootViewController: root)
         nav.delegate = self
         nav.navigationBar.prefersLargeTitles = true
         stacks[ObjectIdentifier(nav)] = [(root as? WindowController)?.window.id ?? 0]
@@ -307,9 +334,9 @@ final class Navigation: NSObject, UINavigationControllerDelegate, UITabBarContro
     }
 
     func pop(_ w: HostWindow, animated: Bool) {
-        guard let c = controllers[w.id], let nav = c.navigationController,
+        guard let c = controllers[w.id], let nav = c.navigationController as? StackController,
               let i = nav.viewControllers.firstIndex(of: c), i > 0 else { return }
-        nav.popToViewController(nav.viewControllers[i - 1], animated: animated)
+        nav.leave(to: nav.viewControllers[i - 1], animated: animated)
     }
 
     private func updatePopGestures(_ nav: UINavigationController) {

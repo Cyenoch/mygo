@@ -363,6 +363,53 @@ func (r *Router) replace(target string, step int) {
 // Back shows the page before, if any.
 func (r *Router) Back() { r.Go(-1) }
 
+// userBack goes back n pages as the user asks to, unless a page on the way
+// prevents it (Route.PreventPop): the page shown, if it does, hears of the
+// attempt.
+func (r *Router) userBack(n int) {
+	if cur := r.current(); r.at > 0 && r.prevents(cur) {
+		r.popAttempt()
+		return
+	}
+	for i := r.at - 1; i > max(0, r.at-n); i-- {
+		if r.prevents(r.entries[i]) {
+			return
+		}
+	}
+	r.Go(-n)
+}
+
+// preventingPop returns the innermost page that prevents a pop of e and
+// whether any page of e is live.
+func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) (*routePage, bool) {
+	live := false
+	for _, id := range slices.Backward(e.pages) {
+		if pg := r.live[id]; pg != nil {
+			live = true
+			if on := pg.preventPop.current(); on != nil && read(on) {
+				return pg, true
+			}
+		}
+	}
+	return nil, live
+}
+
+// prevents reports whether a page of entry e prevents its pop now.
+func (r *Router) prevents(e *routeEntry) bool {
+	pg, _ := r.preventingPop(e, (*reactive.Signal[bool]).Peek)
+	return pg != nil
+}
+
+// popAttempt tells the page shown that the user tried to leave it, if it
+// prevents that.
+func (r *Router) popAttempt() {
+	if pg, _ := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil {
+		if fn := pg.onPopAttempt.current(); fn != nil {
+			fn()
+		}
+	}
+}
+
 // Forward shows the page after, which Back left, if any.
 func (r *Router) Forward() { r.Go(1) }
 
@@ -586,11 +633,15 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 	bindBool(v, func(on bool) { r.page.hideTabs = on })
 }
 
-// PreventPop keeps the user from going back from this page in an iOS
-// SystemStack while v is true. It takes a bool, or a function, signal or
-// memo giving one. The swipe back is disabled and the navigation bar's
-// back button calls OnPopAttempt. The router can still go Back itself.
-// It has no effect on the first page or on other platforms.
+// PreventPop keeps the user from going back from this page while v is true,
+// as one with edits not saved: the Back key and its shortcuts, BackButton,
+// a swipe back, Android's back and the back button of the system's stack
+// (SystemStack) call OnPopAttempt instead. It takes a bool, or a function,
+// signal or memo giving one. Router.Back and the router's other methods
+// still leave the page, as an app does once the user agrees. On iOS,
+// UIKit's swipe back in the system's stack is off meanwhile, calling
+// nothing. A browser's own Back button cannot be prevented, and the first
+// page has nothing to go back to.
 func (r *Route) PreventPop[V BoolValue](v V) {
 	on := reactive.NewSignal(false).OwnedWrite()
 	bindBool(v, on.Set)
@@ -600,10 +651,10 @@ func (r *Route) PreventPop[V BoolValue](v V) {
 	changed.Notify()
 }
 
-// OnPopAttempt calls fn when the user taps the back button while PreventPop
-// is true. For example, ask whether to discard edits and call Router.Back
-// if the user agrees. In a layout the innermost page preventing the pop
-// gets the tap.
+// OnPopAttempt calls fn when the user tries to go back while PreventPop is
+// true. For example, ask whether to discard edits and call Router.Back if
+// the user agrees. In a layout the innermost page preventing the pop gets
+// the attempt.
 func (r *Route) OnPopAttempt(fn func()) {
 	r.page.onPopAttempt.add(fn)
 }
@@ -1211,10 +1262,11 @@ func (r *Router) keys(c *Context) {
 	if platform.MacKeys {
 		back[1], forward[1], mods = KeyBracketLeft, KeyBracketRight, Super
 	}
+	goBack := func() { r.userBack(1) }
 	// Back only while there is a page to go back to: on Android, a back
 	// nothing takes leaves the app.
-	shortcutWhen(c, 0, back[0], func() bool { return r.at > 0 }, r.Back).router = r
-	Shortcut(mods, back[1], r.Back)
+	shortcutWhen(c, 0, back[0], func() bool { return r.at > 0 }, goBack).router = r
+	Shortcut(mods, back[1], goBack)
 	Shortcut(0, forward[0], r.Forward)
 	Shortcut(mods, forward[1], r.Forward)
 }
@@ -1268,13 +1320,13 @@ func ForwardButton(r *Router) Element {
 }
 
 func historyButton(c *Context, r *Router, d int) Element {
-	label, can, dir := "Back", r.CanGoBack, chevronLeft
+	label, can, dir, goes := "Back", r.CanGoBack, chevronLeft, r.userBack
 	if d > 0 {
-		label, can, dir = "Forward", r.CanGoForward, chevronRight
+		label, can, dir, goes = "Forward", r.CanGoForward, chevronRight, r.Go
 	}
 	b := c.add(kindBox).baseStyle(buttonStyle.get(), style.Padding(6, 8)).Focusable().Role(RoleButton).Label(label).Tooltip(label)
 	b.Disabled(func() bool { return !can() })
-	b.OnClick(func() { r.Go(d) })
+	b.OnClick(func() { goes(1) })
 	b.Children(func() { chevron(c, dir).Style(style.Width(16), style.Height(16)) })
 	b.ContextMenu(func(m *Menu) {
 		// The 15 pages nearest, the nearest first.
@@ -1283,7 +1335,7 @@ func historyButton(c *Context, r *Router, d int) Element {
 			if title == "" {
 				title = r.entries[i].loc
 			}
-			m.Item(title).OnClick(func() { r.Go(d * n) })
+			m.Item(title).OnClick(func() { goes(n) })
 		}
 	})
 	return b

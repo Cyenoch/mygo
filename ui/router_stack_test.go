@@ -652,3 +652,91 @@ func TestRouterSystemStackFirst(t *testing.T) {
 		t.Errorf("stack %q", got)
 	}
 }
+
+// Where the router takes the pages back itself, as on Android, every way
+// the user goes back asks the page first.
+func TestRouterPreventPop(t *testing.T) {
+	for _, stacked := range []bool{false, true} {
+		s := &stackHost{can: true}
+		r := NewRouter("/")
+		r.SystemStack = stacked
+		dirty := NewSignal(true)
+		attempts := 0
+		tt := phoneTester(s, func() {
+			BackButton(r)
+			r.View(func(rt *Route) {
+				if rt.Match("/edit") {
+					rt.PreventPop(dirty)
+					rt.OnPopAttempt(func() { attempts++ })
+				}
+			})
+		}, 400, 600)
+		r.Push("/list")
+		tt.Frame()
+		r.Push("/edit")
+		tt.Frame()
+		tt.Advance(time.Second)
+		tries := []struct {
+			name string
+			try  func()
+		}{
+			{"the Back key", func() { tt.Key(0, KeyBack) }},
+			{"BackButton", func() { tt.Click("Back") }},
+			{"the app's gesture", func() { g := r.BeginBack(); g.Update(0.5); g.Finish() }},
+		}
+		if stacked {
+			tries = append(tries, struct {
+				name string
+				try  func()
+			}{"the toolbar's arrow", func() {
+				tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: len(s.last()) - 1})
+			}})
+		}
+		for i, c := range tries {
+			c.try()
+			tt.Frame()
+			if r.Path() != "/edit" || attempts != i+1 {
+				t.Fatalf("stacked %v: after %s: at %s, %d attempts, want %d", stacked, c.name, r.Path(), attempts, i+1)
+			}
+		}
+		// Android's predictive back does not move the page that stays.
+		tt.send(platform.SurfaceEvent{Kind: platform.SurfaceBackGesture, Text: "started"})
+		if r.views[0].peek != nil {
+			t.Errorf("stacked %v: the back gesture moves the page", stacked)
+		}
+		tt.send(platform.SurfaceEvent{Kind: platform.SurfaceBackGesture, Text: "cancelled"})
+		// A page pushed over it goes back to it, but not past it.
+		r.Push("/picker")
+		tt.Frame()
+		r.userBack(2)
+		if r.Path() != "/picker" {
+			t.Errorf("stacked %v: went back past the editor to %s", stacked, r.Path())
+		}
+		tt.Key(0, KeyBack)
+		tt.Frame()
+		if r.Path() != "/edit" || attempts != len(tries) {
+			t.Errorf("stacked %v: back from the picker: at %s, %d attempts", stacked, r.Path(), attempts)
+		}
+		dirty.Set(false)
+		tt.Frame()
+		for _, c := range tries {
+			c.try()
+			tt.Frame()
+			if r.Path() != "/list" {
+				t.Errorf("stacked %v: %s once saved: at %s", stacked, c.name, r.Path())
+			}
+			r.Push("/edit")
+			tt.Frame()
+			tt.Advance(time.Second)
+		}
+		if attempts != len(tries) {
+			t.Errorf("stacked %v: %d attempts once saved", stacked, attempts-len(tries))
+		}
+		dirty.Set(true)
+		tt.Frame()
+		r.Back()
+		if r.Path() != "/list" {
+			t.Errorf("stacked %v: Router.Back stayed at %s", stacked, r.Path())
+		}
+	}
+}

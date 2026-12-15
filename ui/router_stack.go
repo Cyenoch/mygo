@@ -80,13 +80,7 @@ func (f *fingers) router(v any) {
 	e.on(platform.SurfaceStackPopAttempt, func(ev platform.SurfaceEvent) bool {
 		// A second tap can reach us after the first took the page away.
 		if !st.gone && r.at > 0 && r.current().key == ev.ID {
-			e.handle(func() {
-				if pg, _ := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil {
-					if fn := pg.onPopAttempt.current(); fn != nil {
-						fn()
-					}
-				}
-			})
+			e.handle(r.popAttempt)
 		}
 		return true
 	})
@@ -151,21 +145,6 @@ func (st *routerStack) screens() []platform.StackScreen {
 	return screens
 }
 
-// preventingPop returns the innermost page that prevents a pop of e and
-// whether any page of e is live.
-func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) (*routePage, bool) {
-	live := false
-	for _, id := range slices.Backward(e.pages) {
-		if pg := r.live[id]; pg != nil {
-			live = true
-			if on := pg.preventPop.current(); on != nil && read(on) {
-				return pg, true
-			}
-		}
-	}
-	return nil, live
-}
-
 // hidesTabs reports whether a page of entry e hides the bar of tabs
 // (Route.HideTabs).
 func (r *Router) hidesTabs(e *routeEntry) bool {
@@ -216,8 +195,11 @@ func (st *routerStack) popped(n int) {
 	if f, ok := st.e.touch.(*fingers); ok {
 		f.titleScrollTold = false
 	}
-	if r := st.router; r.at >= n-1 {
-		r.Go(n - 1 - r.at)
+	if r := st.router; r.stackMoves {
+		// Its screens are gone, whatever the page wants.
+		r.Go(min(0, n-1-r.at))
+	} else if r.at >= n {
+		r.userBack(r.at - n + 1)
 	}
 	st.e.mark(st.e.root, dirtyPaint)
 	st.e.wake()
