@@ -47,7 +47,7 @@ import (
 // Route.View shows: the layout stays, keeping its state, as they change
 // inside it.
 //
-// A page keeps its elements, hidden, while it is among the ten pages
+// By default the router keeps the elements of the ten hidden pages
 // nearest the one shown in the history, on both sides: going back to one
 // finds it scrolled where it was, with what was typed, and the keyboard
 // focus where it was. Going to a page moves the focus into it, unless the focus
@@ -75,6 +75,11 @@ type Router struct {
 	// "/app" (default "/"). Set both before View. Elsewhere they have no effect.
 	HistoryMode HistoryMode
 	BasePath    string
+
+	// MaxKeepAlive limits how many pages each View keeps besides the one
+	// shown. Zero keeps the ten nearest in the history, a positive limit
+	// keeps the most recently shown, and a negative one keeps none.
+	MaxKeepAlive int
 
 	// SystemStack has phones show the pages as the system's own stack of
 	// screens: the history up to the page shown is the stack, under the
@@ -639,6 +644,11 @@ func (r *Route) Title[V StringValue](v V) {
 	bindString(v, func(s string) { r.page.title.Set(s) })
 }
 
+// KeepAlive sets whether the router may keep the page when it leaves
+// the screen. Call KeepAlive(false) in View to drop it after its exit
+// transition and make it anew on return.
+func (r *Route) KeepAlive(keep bool) { r.page.noKeepAlive = !keep }
+
 // HideTabs hides the bar of tabs while the page shows, when v is true, as
 // UIKit's hidesBottomBarWhenPushed: on a phone, in a bar of tabs, the bar
 // goes away while the page shows, and comes back when the router goes back
@@ -738,8 +748,7 @@ type routeView struct {
 	// watch settles a transition when its animation is turned off while it
 	// runs; it stops when the transition does.
 	watch *FrameLoop
-	// gone is the page going away that no entry keeps, as one Replace
-	// replaced: dropped as its transition ends.
+	// gone is the page to drop as its transition ends.
 	gone *routePage
 	// peek is the page before, which a gesture going back shows under the
 	// page shown, taken peekX of the way back (router_swipe.go), and
@@ -762,8 +771,11 @@ type routePage struct {
 	title    *reactive.Signal[string]
 	focus    nodeID
 	focusGen uint32
+	// lastShown is the router revision when the page last showed.
+	lastShown uint64
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
 	hideTabs     bool
+	noKeepAlive  bool
 	preventPop   popBindings[*reactive.Signal[bool]]
 	onPopAttempt popBindings[func()]
 }
@@ -897,7 +909,7 @@ func (v *routeView) update() {
 		pg.frame.Hidden(false)
 	}
 	if old != nil && !v.transition(old, pg, from, cur.loc, swiped) {
-		old.frame.Hidden(true)
+		old.hide()
 		if swiped >= 0 {
 			// Shown at once: what the gesture posed stands as before.
 			e.setSlideLayer(old.frame.id, false, false)
@@ -908,6 +920,7 @@ func (v *routeView) update() {
 		}
 	}
 	v.shown = id
+	pg.lastShown = r.rev.Peek()
 	v.keep(cur)
 	if old == nil {
 		// The first page shows as the view does: the focus is the app's.
@@ -1033,7 +1046,7 @@ func (v *routeView) transition(old, pg *routePage, from, to string, swiped float
 	case dir == 0:
 		// Across, the page fades in in place of the other, which goes at
 		// once: the two would blur into each other.
-		old.frame.Hidden(true)
+		old.hide()
 		move(pg, fade(pageSt), pageSt)
 		pages[0] = nil
 	default:
@@ -1161,7 +1174,7 @@ func (v *routeView) done() {
 		e.setSlideLayer(pg.frame.id, false, false)
 		pg.frame.baseStyle(pageStyle())
 		if i == 0 && pg.id != v.shown {
-			pg.frame.Hidden(true)
+			pg.hide()
 		}
 	}
 	if v.moving[0] != nil && v.stage.Valid() {
@@ -1216,27 +1229,67 @@ func (v *routeView) tab(pg *routePage, k KeyEvent) bool {
 	return true
 }
 
-// keep keeps the pages of the entries nearest the one shown, up to
-// keptPages besides it, and drops the others: of a layout's view, those
-// inside the same layout.
+// hide hides the page and drops inner pages that opted out, now that
+// the layout has finished leaving the screen.
+func (pg *routePage) hide() {
+	pg.frame.Hidden(true)
+	if _, layout := pg.view.r.layouts[pg.id]; !layout {
+		return
+	}
+	// Walk from the inside out: dropping a layout removes its views.
+	for _, v := range slices.Backward(pg.view.r.views) {
+		inner := v.pages[v.shown]
+		if v.level > pg.view.level && inner != nil && inner.noKeepAlive && v.c.e.within(v.box.id, pg.frame.id) {
+			if v.unpeek != nil {
+				v.unpeek(true)
+			}
+			v.done()
+			v.drop(inner)
+		}
+	}
+}
+
+// keep drops pages outside the history or the view's limit.
 func (v *routeView) keep(cur *routeEntry) {
 	r := v.r
+	limit := keptPages
+	switch {
+	case r.MaxKeepAlive < 0:
+		limit = 0
+	case r.MaxKeepAlive > 0:
+		// Consider all mounted pages before choosing by recency.
+		limit = len(v.pages) - 1
+	}
 	kept := map[uint64]bool{v.shown: true}
 	n := 0
-	for d := 1; n < keptPages && (r.at-d >= 0 || r.at+d < len(r.entries)); d++ {
+	for d := 1; n < limit && (r.at-d >= 0 || r.at+d < len(r.entries)); d++ {
 		for _, i := range [2]int{r.at - d, r.at + d} {
-			if i < 0 || i >= len(r.entries) || n == keptPages {
+			if i < 0 || i >= len(r.entries) || n == limit {
 				continue
 			}
 			e := r.entries[i]
 			if len(e.pages) <= v.level || v.level > 0 && e.pages[v.level-1] != cur.pages[v.level-1] {
 				continue
 			}
-			if p := e.pages[v.level]; !kept[p] {
+			p := e.pages[v.level]
+			if pg := v.pages[p]; pg != nil && pg.noKeepAlive || pg == nil && r.MaxKeepAlive > 0 {
+				continue
+			}
+			if !kept[p] {
 				kept[p] = true
 				n++
 			}
 		}
+	}
+	for r.MaxKeepAlive > 0 && n > r.MaxKeepAlive {
+		var oldest *routePage
+		for id := range kept {
+			if pg := v.pages[id]; id != v.shown && (oldest == nil || pg.lastShown < oldest.lastShown) {
+				oldest = pg
+			}
+		}
+		delete(kept, oldest.id)
+		n--
 	}
 	for id, pg := range v.pages {
 		if kept[id] {

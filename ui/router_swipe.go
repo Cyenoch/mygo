@@ -27,6 +27,8 @@ type pagePeek struct {
 	// under is the page before, and shown the page the gesture takes
 	// back.
 	under, shown *routePage
+	// fresh says the gesture made the page beneath it for the preview.
+	fresh bool
 	// side is +1 left to right, -1 right to left, matching v.slide().
 	side float32
 	// settle cancels the slide back of a gesture given up.
@@ -145,7 +147,8 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	e := v.c.e
 	id := v.r.pageAt(prev, v.level)
 	under := v.pages[id]
-	if under == nil {
+	fresh := under == nil
+	if fresh {
 		under = v.make(id, prev)
 	} else {
 		under.frame.Hidden(false)
@@ -170,7 +173,7 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	shown.frame.baseResolved(&upper)
 	v.still(under)
 	under.frame.baseResolved(&lower)
-	p := &pagePeek{v: v, under: under, shown: shown, side: side}
+	p := &pagePeek{v: v, under: under, shown: shown, fresh: fresh, side: side}
 	v.peek, v.peekX, v.unpeek = p, 0, p.end
 	v.peekAt(0)
 }
@@ -290,6 +293,9 @@ func (p *pagePeek) end(reset bool) {
 	}
 	if v.stage.Valid() {
 		v.stage.baseStyle(pageStyle())
+	}
+	if p.fresh {
+		v.drop(p.under)
 	}
 	e.wake()
 }

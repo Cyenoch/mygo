@@ -7,6 +7,37 @@ import (
 	"github.com/egoist/mygo/style"
 )
 
+func TestRouterBackPreviewWithoutKeepAlive(t *testing.T) {
+	r := NewRouter("/")
+	r.MaxKeepAlive = -1
+	var home Element
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/") {
+				home = rt.Page()
+			}
+			Text(rt.Path())
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/detail")
+	tt.Advance(time.Second)
+	if home.Valid() {
+		t.Fatal("home stayed mounted with retention disabled")
+	}
+	g := r.BeginBack()
+	g.Update(0.5)
+	tt.Frame()
+	if !home.Valid() || !tt.HasExactText("/") {
+		t.Fatal("the gesture did not show home")
+	}
+	g.Cancel()
+	tt.Advance(time.Second)
+	if home.Valid() || tt.Timers() != 0 || r.Path() != "/detail" {
+		t.Errorf("cancelled at %s, home mounted %v, %d timers", r.Path(), home.Valid(), tt.Timers())
+	}
+}
+
 // An app's own gesture takes a Router's page back on a desktop, with no
 // fingers: the page before, a parameterized one kept as it was left,
 // shows beneath; Cancel slides the page back and keeps the history, and

@@ -153,6 +153,25 @@ func TestRouterSystemStack(t *testing.T) {
 	}
 }
 
+func TestRouterSystemStackWithoutKeepAlive(t *testing.T) {
+	s := &stackHost{can: true, moves: true}
+	r := NewRouter("/")
+	r.SystemStack = true
+	r.MaxKeepAlive = -1
+	tt := stackTester(s, r, nil)
+	defer tt.Close()
+	home := s.last()[0]
+	r.Push("/notes")
+	tt.Frame()
+	if got := s.last(); len(got) != 2 || got[0] != home {
+		t.Fatalf("after leaving home: %+v", got)
+	}
+	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: 1})
+	if got := s.last(); len(got) != 1 || got[0] != home || !tt.HasExactText("/") {
+		t.Errorf("popped to %+v, showing %q", got, tt.Texts())
+	}
+}
+
 // A title changing changes the screen's title.
 func TestRouterSystemStackTitle(t *testing.T) {
 	s := &stackHost{can: true, moves: true}

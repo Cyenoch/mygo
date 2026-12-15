@@ -335,14 +335,19 @@ func TestRouterKeepsPages(t *testing.T) {
 		t.Fatalf("back, scrolled to %v, %q", scrollY(), tt.Texts())
 	}
 	// More than ten pages away, it is too far to keep.
-	for i := range keptPages + 1 {
+	for i := range 10 {
 		r.Push(fmt.Sprintf("/p/%d", i))
 		tt.Frame()
 	}
-	if scroll.Valid() || len(r.live) != keptPages+1 {
-		t.Errorf("a page far away is kept: %d pages", len(r.live))
+	if !scroll.Valid() {
+		t.Fatal("the tenth page back was dropped")
 	}
-	r.Go(-(keptPages + 1))
+	r.Push("/far")
+	tt.Frame()
+	if scroll.Valid() {
+		t.Error("the eleventh page back was kept")
+	}
+	r.Go(-11)
 	tt.Frame()
 	if scrollY() != 0 || !tt.HasText("Clicked 0") {
 		t.Fatalf("far back, scrolled to %v, %q", scrollY(), tt.Texts())
@@ -355,6 +360,108 @@ func TestRouterKeepsPages(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Clicked 0") {
 		t.Fatalf("a page replaced kept its state: %q", tt.Texts())
+	}
+}
+
+func TestRouterMaxKeepAlive(t *testing.T) {
+	r := NewRouter("/a")
+	r.Transition = PageNone
+	r.MaxKeepAlive = 2
+	var made, dropped []string
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			p := rt.Path()
+			made = append(made, p)
+			OnCleanup(func() { dropped = append(dropped, p) })
+			Text(p)
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/b")
+	r.Push("/c")
+	r.Go(-2)
+	r.Go(2)
+	r.Push("/d")
+	tt.Frame()
+	// The jump used /a more recently than /b, though /b is nearer.
+	if !slices.Equal(dropped, []string{"/b"}) || !tt.HasText("/d") {
+		t.Fatalf("dropped %q, showing %q", dropped, tt.Texts())
+	}
+	r.Back()
+	r.Go(-2)
+	tt.Frame()
+	if len(made) != 4 || !tt.HasText("/a") {
+		t.Errorf("back to /a: made %q, showing %q", made, tt.Texts())
+	}
+}
+
+func TestRouterKeepAlive(t *testing.T) {
+	r := NewRouter("/")
+	r.Transition = PageNone
+	var home, edit Element
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			switch rt.Path() {
+			case "/":
+				home = rt.Page()
+			case "/edit":
+				rt.KeepAlive(false)
+				edit = rt.Page()
+			}
+			Text(rt.Path())
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/edit")
+	first := edit
+	r.Push("?tab=2")
+	if !first.Valid() {
+		t.Fatal("a query change dropped the page")
+	}
+	r.Replace("/saved")
+	if first.Valid() || !home.Valid() {
+		t.Fatal("replacing the second entry should drop only the editor")
+	}
+	r.Back()
+	tt.Frame()
+	if !edit.Valid() || !tt.HasText("/edit") {
+		t.Fatalf("back to the editor: %q", tt.Texts())
+	}
+	r.Back()
+	if edit.Valid() || !home.Valid() {
+		t.Fatal("going back should drop the editor and keep home")
+	}
+}
+
+func TestRouterKeepAliveInsideLayout(t *testing.T) {
+	r := NewRouter("/settings/edit")
+	r.Transition = PageSlide
+	var layout, edit Element
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/settings/{section...}") {
+				layout = rt.Page()
+				rt.View(func(in *Route) {
+					in.KeepAlive(false)
+					edit = Text(in.Path())
+				})
+			}
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/about")
+	tt.Frame()
+	if !tt.HasText("/edit") {
+		t.Fatal("the editor disappeared during the layout's slide")
+	}
+	tt.Advance(slideTime)
+	if !layout.Valid() || edit.Valid() {
+		t.Fatal("only the layout should stay mounted")
+	}
+	r.Back()
+	tt.Advance(slideTime)
+	if !tt.HasText("/edit") {
+		t.Fatal("the editor did not return with its layout")
 	}
 }
 

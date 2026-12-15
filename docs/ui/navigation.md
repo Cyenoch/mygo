@@ -192,11 +192,17 @@ an independent history of its own.
 
 ## Pages keep their state
 
-A router keeps the 10 pages nearest the current entry mounted (hidden),
+By default a router keeps the 10 pages nearest the current entry mounted (hidden),
 counting both sides of the history, so going back restores scroll
 positions, local signals, typed text and focus without rebuilding the
 page. A hidden page's bindings keep running; its layout waits until it
 shows again.
+
+Set `Router.MaxKeepAlive` to a positive number to keep that many of the
+most recently shown pages in each view, besides the current page. Zero
+uses the default. A negative value keeps no hidden pages. To opt out for
+one page, call `r.KeepAlive(false)` in its view. The router drops it
+after its exit transition and rebuilds it on return.
 
 Navigating to the same path with a different query string keeps the same
 mounted page in a new history entry. Read query parameters reactively with
