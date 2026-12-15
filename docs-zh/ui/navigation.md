@@ -80,27 +80,26 @@ func (app *notesApp) sidebar() {
 
 在[从右到左](right-to-left.md)的界面中，`Alt+Right` 后退，`Alt+Left` 前进。
 
-## 导航守卫
+## 导航前询问
 
-设置 `Router.BeforeNavigate` 可以在路由器离开当前页面前检查或取消导航。它接收 `ui.NavigationEvent`（包含 `From`、含查询字符串的完整目标地址 `To`，以及 `Kind`：`ui.NavigatePush`、`ui.NavigateReplace`、`ui.NavigateBack` 或 `ui.NavigateForward`），返回 `true` 允许导航，返回 `false` 取消导航：
+路由器前往另一个页面之前会询问 `BeforeNavigate`，无论由什么发起：`Push` 和路由器的其他方法、链接、后退和前进的按钮与按键、返回滑动，以及浏览器自己的按钮和地址栏。适合放在这里的是对许多页面都成立的规则，例如需要登录的页面：
 
 ```go
 app.router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
-	if ev.To == "/admin" && !app.signedIn.Peek() {
-		app.router.Replace("/login")
+	if strings.HasPrefix(ev.To, "/admin") && !app.signedIn.Peek() {
+		app.next = ev.To
+		app.router.Push("/login")
 		return false
 	}
 	return true
 }
 ```
 
-`BeforeNavigate` 会在编程导航（`Push`、`Replace`、`ReplaceForward`、`Back`、`Forward`、`Go`）、`ui.Link`、`ui.BackButton`、`ui.ForwardButton`、历史快捷键、滑动返回手势、浏览器历史事件以及 `SystemStack` 出栈时触发。`NewRouter` 设置初始页面时不触发它。因为 `To` 包含查询字符串的完整地址，如需拦截整个路径前缀或忽略查询参数，请先解析或匹配其中的路径部分。
+`ev.From` 和 `ev.To` 是 `/notes/42?tab=info` 这样的位置，`ev.Kind` 是 `ui.NavigatePush`、`NavigateReplace`、`NavigateBack` 或 `NavigateForward`。返回 `false` 会留在当前页面：滑动的页面会滑回原位，浏览器会回到该页面的地址。在其中前往另一个页面会取代所询问的导航，无论返回什么，并且不会再次询问。
 
-在 `BeforeNavigate` 内部调用 `Push`、`Replace`、`ReplaceForward` 或 `Go` 时不会再次递归触发 `BeforeNavigate`：
-- 返回 `false` 会取消原导航，仅保留重定向结果。
-- 返回 `true` 则在重定向后继续原导航；对于 `Back`、`Forward` 或 `Go`，只要原目标条目仍在历史记录中，路由器就会前往该已批准的目标条目（若已在该条目或已被移除则停止）。
+它必须立即回答。要先询问用户，请返回 `false` 并打开对话框，在用户同意后从那里导航，并让 `BeforeNavigate` 放行。如果只是防止用户误按后退而丢失修改，请使用 [`PreventPop`](#手机)，它会提前告诉 iOS 页面要留下：在系统栈中，被 `BeforeNavigate` 留下的页面会先离开屏幕再回来。
 
-当返回手势（`BeginBack` 或边缘滑动）被 `BeforeNavigate` 取消（或在同页面上发生重定向）时，页面会滑回原位。在启用 `SystemStack` 的 iOS 上，UIKit 会先弹出原生页面再通知路由器，因此在不重定向的情况下取消出栈时会将该页面重新压回导航栈。
+`NewRouter` 给出的页面不会询问，但浏览器打开应用时地址中的页面会询问。
 
 ## 页面过渡
 
@@ -203,3 +202,14 @@ ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 ```
 
 `r.HideTabs` 在页面显示时隐藏标签栏，就像 UIKit 的 `hidesBottomBarWhenPushed`，用于想要整个屏幕高度的页面：它接受一个 bool，或给出 bool 的信号、memo 或函数，在页面进入栈时读取。路由器的第一页显示在窗口本身中，标签栏属于窗口，因此第一页从不隐藏它（参见[手机上的界面](../mobile/interface.md#标签页和栈)）。
+
+有未保存修改的页面可以用 `PreventPop` 防止用户不小心离开，并在 `OnPopAttempt` 中询问：
+
+```go
+case r.Match("/notes/{id}/edit"):
+	r.PreventPop(app.dirty)
+	r.OnPopAttempt(func() { app.asking.Set(true) }) // 一个对话框，其中的“放弃”调用 app.router.Back()
+	app.editor(r.Param("id"))
+```
+
+`PreventPop` 接受一个 bool，或给出 bool 的信号、memo 或函数，并在页面存在期间一直跟随它。它为真时，后退键及其快捷键、`ui.BackButton`、返回滑动、Android 的返回和系统栈的返回按钮都会调用 `OnPopAttempt` 而不是返回；从它上面推入的页面返回时，也不会越过它。在 iOS 上，系统栈中 UIKit 的滑动返回在此期间关闭。`router.Back()` 和路由器的其他方法仍然可以离开该页面；浏览器自己的后退按钮也会离开页面，它会询问 [`BeforeNavigate`](#导航前询问)。

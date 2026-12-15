@@ -1174,8 +1174,12 @@ gained one field, `SurfaceNative.Canvas`.
   (`browserHistory`, nil elsewhere). Its location goes in the URL's
   fragment and the number of its entry (`Router.base + at`, `base`
   counting the entries dropped past `maxHistory`) in `history.state`:
-  `Push` is `pushState`, `Replace` `replaceState`, `Go` `history.go`,
-  whose `popstate` finds the router there already. A `popstate` of the
+  `Push` is `pushState`, `Replace` `replaceState`, `Go` `history.go`.
+  The router moves at once and `sync` has the tab follow: it writes the
+  entries the tab lacks (`routeEntry.inTab`) and goes to the one shown,
+  waiting for the `popstate` of each `history.go`, as browsers go through
+  their history later. So what `Router.BeforeNavigate` refuses or
+  redirects after the browser moved needs nothing of its own. A `popstate` of the
   browser's own buttons goes to the entry of its number; one just before
   the router's first or after its last, as after a reload (which takes
   the number of the browser's entry for the router's), becomes the
@@ -1270,7 +1274,11 @@ exclude `ios` and `android`, which their constraints otherwise include.
   the transaction before answering, as Metal's frames show without
   waiting for UIKit's commit. A screen the user pops (`StackPopped`)
   takes the router back; the surface hides under the snapshot until the
-  core presented the page there (`StackShown`). The router shows each
+  core presented the page there (`StackShown`). A screen with `PreventPop` (`Route.PreventPop`)
+  has a `backAction`, which reports `StackPopAttempt`, and no swipe back;
+  `StackController` refuses the pops of the menu the back button shows when
+  held, which UIKit makes past that action. Elsewhere the router asks the
+  page itself (`Router.userBack`). The router shows each
   page at once there, the system moving the screens; on Android the
   toolbar alone follows the stack and the router slides the pages. Each
   screen of native UI on iOS holds an empty scroll view over the surface

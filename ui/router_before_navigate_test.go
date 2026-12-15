@@ -215,68 +215,45 @@ func TestRouterBeforeNavigateReentrant(t *testing.T) {
 		t.Fatalf("Push+false Back: loc=%q, want /home", r2.Location())
 	}
 
-	// Case 3: redirect with Replace and return true (must not recurse or corrupt stack).
-	r3 := NewRouter("/home")
-	guardCalls = 0
-	r3.BeforeNavigate = func(ev NavigationEvent) bool {
-		guardCalls++
-		if ev.To == "/admin" {
-			r3.Replace("/login")
-			return true
+	// Case 3: a navigation in BeforeNavigate takes the place of the one
+	// asked about, whatever it returns and wherever it ends.
+	for name, sc := range map[string]struct {
+		go_   func(r *Router)
+		guard func(r *Router)
+		want  []string
+		at    int
+	}{
+		"push, replace":          {func(r *Router) { r.Push("/x") }, func(r *Router) { r.Replace("/login") }, []string{"/a", "/login", "/c"}, 1},
+		"push, push the same":    {func(r *Router) { r.Push("/x") }, func(r *Router) { r.Push("/x") }, []string{"/a", "/b", "/x"}, 2},
+		"back, replace":          {func(r *Router) { r.Back() }, func(r *Router) { r.Replace("/login") }, []string{"/a", "/login", "/c"}, 1},
+		"back, back":             {func(r *Router) { r.Back() }, func(r *Router) { r.Back() }, []string{"/a", "/b", "/c"}, 0},
+		"forward, push":          {func(r *Router) { r.Forward() }, func(r *Router) { r.Push("/x") }, []string{"/a", "/b", "/x"}, 2},
+		"forward, push and back": {func(r *Router) { r.Forward() }, func(r *Router) { r.Push("/x"); r.Back() }, []string{"/a", "/b", "/x"}, 1},
+		"replace, forward":       {func(r *Router) { r.Replace("/x") }, func(r *Router) { r.Forward() }, []string{"/a", "/b", "/c"}, 2},
+	} {
+		for _, ok := range []bool{false, true} {
+			r := NewRouter("/a")
+			r.Push("/b")
+			r.Push("/c")
+			r.Back()
+			asked := 0
+			r.BeforeNavigate = func(NavigationEvent) bool {
+				asked++
+				sc.guard(r)
+				return ok
+			}
+			sc.go_(r)
+			var got []string
+			for _, e := range r.entries {
+				got = append(got, e.loc)
+			}
+			if asked != 1 || !slices.Equal(got, sc.want) || r.at != sc.at {
+				t.Errorf("%s, returning %v: asked %d times, at %d of %q; want once, at %d of %q", name, ok, asked, r.at, got, sc.at, sc.want)
+			}
 		}
-		return true
-	}
-	r3.Push("/admin")
-	if guardCalls != 1 || r3.Location() != "/admin" {
-		t.Fatalf("Replace+true: calls=%d loc=%q", guardCalls, r3.Location())
-	}
-	r3.Back()
-	if r3.Location() != "/login" {
-		t.Fatalf("Replace+true Back: loc=%q, want /login", r3.Location())
 	}
 
-	// Case 4: redirect with Push to same target and return true avoids duplicate entry.
-	r4 := NewRouter("/home")
-	r4.BeforeNavigate = func(ev NavigationEvent) bool {
-		r4.Push(ev.To)
-		return true
-	}
-	r4.Push("/admin")
-	if len(r4.entries) != 2 || r4.Location() != "/admin" {
-		t.Fatalf("Push(same)+true: len=%d loc=%q", len(r4.entries), r4.Location())
-	}
-
-	// Case 5: redirecting inside Back() with Replace and returning false or true.
-	r5 := NewRouter("/home")
-	r5.Push("/detail")
-	r5.BeforeNavigate = func(ev NavigationEvent) bool {
-		if ev.Kind == NavigateBack {
-			r5.Replace("/login")
-			return false
-		}
-		return true
-	}
-	r5.Back()
-	if r5.Location() != "/login" || len(r5.entries) != 2 {
-		t.Fatalf("Back+Replace+false: loc=%q len=%d", r5.Location(), len(r5.entries))
-	}
-
-	r6 := NewRouter("/home")
-	r6.Push("/mid")
-	r6.Push("/detail")
-	r6.BeforeNavigate = func(ev NavigationEvent) bool {
-		if ev.Kind == NavigateBack {
-			r6.Replace("/login")
-			return true
-		}
-		return true
-	}
-	r6.Back()
-	if r6.Location() != "/mid" || r6.at != 1 {
-		t.Fatalf("Back+Replace+true: loc=%q at=%d", r6.Location(), r6.at)
-	}
-
-	// Case 6: navigating a second router inside BeforeNavigate still triggers its own guard.
+	// Case 4: navigating a second router inside BeforeNavigate still triggers its own guard.
 	other := NewRouter("/o1")
 	var otherCalls int
 	other.BeforeNavigate = func(NavigationEvent) bool {
@@ -291,57 +268,6 @@ func TestRouterBeforeNavigateReentrant(t *testing.T) {
 	r7.Push("/b")
 	if otherCalls != 1 || other.Location() != "/o2" || r7.Location() != "/b" {
 		t.Fatalf("nested other router: otherCalls=%d other=%q r7=%q", otherCalls, other.Location(), r7.Location())
-	}
-
-	// Case 7: Go() with guard redirecting and returning true follows approved target entry by identity.
-	r8 := NewRouter("/a")
-	r8.Push("/b")
-	r8.Push("/c")
-	r8.BeforeNavigate = func(ev NavigationEvent) bool {
-		r8.Back()
-		return true
-	}
-	r8.Back()
-	if r8.Location() != "/b" || r8.at != 1 {
-		t.Fatalf("Go+Back+true: loc=%q at=%d, want /b at 1", r8.Location(), r8.at)
-	}
-
-	// Case 8: Forward() with guard Push truncating target and returning true stops cleanly.
-	r9 := NewRouter("/a")
-	r9.Push("/b")
-	r9.Back()
-	r9.BeforeNavigate = func(ev NavigationEvent) bool {
-		r9.Push("/other")
-		return true
-	}
-	r9.Forward()
-	if r9.Location() != "/other" || r9.at != 1 {
-		t.Fatalf("Forward+Push(truncate)+true: loc=%q at=%d, want /other at 1", r9.Location(), r9.at)
-	}
-
-	// Case 9: Go() where guard replaces target or truncates history and returns
-	// to the original index/pointer before returning true must not panic or
-	// navigate to the replacement.
-	for _, sc := range []string{"replace", "truncate"} {
-		r10 := NewRouter("/a")
-		r10.Push("/b")
-		r10.Push("/c")
-		r10.Go(-2)
-		r10.BeforeNavigate = func(NavigationEvent) bool {
-			if sc == "replace" {
-				r10.Go(2)
-				r10.Replace("/x")
-				r10.Go(-2)
-			} else {
-				r10.Push("/x")
-				r10.Back()
-			}
-			return true
-		}
-		r10.Go(2)
-		if r10.Location() != "/a" || r10.at != 0 {
-			t.Fatalf("Go(%s)+return-to-start+true: loc=%q at=%d, want /a at 0", sc, r10.Location(), r10.at)
-		}
 	}
 }
 

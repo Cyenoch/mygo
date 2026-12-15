@@ -92,13 +92,13 @@ type Router struct {
 	// Elsewhere, as on desktops and in browsers, it changes nothing.
 	SystemStack bool
 
-	// BeforeNavigate is called before the router moves to another page,
-	// returning true to allow the navigation or false to cancel it. It runs
-	// on Push, Replace, ReplaceForward, Back, Forward, Go, Links,
-	// BackButton, ForwardButton, history shortcuts, swipe-back, browser
-	// history navigation, and SystemStack pops; NewRouter does not call it.
-	// Calling Push, Replace, ReplaceForward or Go inside BeforeNavigate
-	// redirects without invoking BeforeNavigate recursively.
+	// BeforeNavigate, when set, is asked before the router goes to another
+	// page, whatever asks for it: Push and the router's other methods,
+	// Links, BackButton and ForwardButton, the keys, a swipe back, the
+	// system's stack (SystemStack) and a browser's own buttons and address
+	// bar. Returning false stays on the page shown. Going to another page
+	// in it, as to a sign-in, which does not ask again, takes the place of
+	// what it was asked about, whatever it returns.
 	BeforeNavigate func(NavigationEvent) bool
 
 	entries []*routeEntry
@@ -119,38 +119,40 @@ type Router struct {
 	views []*routeView
 	// stacked is set while the window shows the pages as the system's
 	// stack (router_stack.go), stackMoves while the system moves them
-	// itself; keyed counts the keys of entries in it.
+	// itself.
 	stacked, stackMoves bool
-	keyed               uint64
+	// popChanged wakes the stack when a page adds or removes a PreventPop binding.
+	popChanged *reactive.Signal[struct{}]
 	// step is the way the latest navigation went in the history, which
 	// PageSlide slides by: forward (Push, Forward, ReplaceForward) above 0,
 	// back below, and 0 in place (Replace).
-	step       int
-	navigating bool
+	step int
+	// asking is set while BeforeNavigate runs.
+	asking bool
 }
 
-// NavigationKind is what started a Router navigation (NavigationEvent).
+// NavigationEvent is where a Router is about to go (Router.BeforeNavigate).
+type NavigationEvent struct {
+	// From and To are the locations of the page shown and of the one asked
+	// for, as "/notes/42?tab=info".
+	From, To string
+	Kind     NavigationKind
+}
+
+// NavigationKind is how a Router goes to a page.
 type NavigationKind uint8
 
 const (
-	// NavigatePush is Push, or clicking a Link to a path.
+	// NavigatePush goes to a page after the one shown: Push, a Link, or an
+	// address typed into a browser.
 	NavigatePush NavigationKind = iota
-	// NavigateReplace is Replace or ReplaceForward.
+	// NavigateReplace shows a page in place of the one shown: Replace and
+	// ReplaceForward, or the address a browser opened the app with.
 	NavigateReplace
-	// NavigateBack is Back, Go with a negative step, or a back swipe,
-	// key, button or system stack pop.
+	// NavigateBack and NavigateForward go through the history.
 	NavigateBack
-	// NavigateForward is Forward, Go with a positive step, or a forward
-	// key or button.
 	NavigateForward
 )
-
-// NavigationEvent is passed to Router.BeforeNavigate before a navigation.
-type NavigationEvent struct {
-	From string
-	To   string
-	Kind NavigationKind
-}
 
 // PageTransition is how a Router's pages replace each other.
 type PageTransition uint8
@@ -209,9 +211,12 @@ type routeEntry struct {
 	// key tells the entry's screen apart in the system's stack, 0 until it
 	// goes onto it, as it asks whether it hides the bar of tabs; title is
 	// the title it last had there, which the stack keeps as its pages go.
-	key      uint64
-	hideTabs bool
-	title    string
+	key        uint64
+	hideTabs   bool
+	preventPop bool
+	title      string
+	// inTab says the browser's history has the entry (tabHistory).
+	inTab bool
 }
 
 const (
@@ -224,18 +229,22 @@ const (
 // NewRouter returns a router showing the page at path.
 func NewRouter(path string) *Router {
 	r := &Router{}
-	r.replace(path, 0, false)
+	r.Replace(path)
 	return r
 }
 
-// allow checks BeforeNavigate for a navigation from old to dst.
-func (r *Router) allow(old, dst string, kind NavigationKind) bool {
-	if r.BeforeNavigate == nil || r.navigating {
+// allow asks BeforeNavigate whether to go from the page shown to the one
+// at to: not when it says no, nor once it went to another page itself.
+func (r *Router) allow(to string, kind NavigationKind) bool {
+	if r.BeforeNavigate == nil || r.asking {
 		return true
 	}
-	r.navigating = true
-	defer func() { r.navigating = false }()
-	return r.BeforeNavigate(NavigationEvent{From: old, To: dst, Kind: kind})
+	ev := NavigationEvent{From: r.current().loc, To: to, Kind: kind}
+	rev := r.signal().Peek()
+	r.asking = true
+	defer func() { r.asking = false }()
+	ok := reactive.Untrack(func() bool { return r.BeforeNavigate(ev) })
+	return ok && r.signal().Peek() == rev
 }
 
 // signal returns the signal that changes with the router.
@@ -253,6 +262,15 @@ func (r *Router) madeSignal() *reactive.Signal[uint64] {
 		r.made = reactive.NewSignal[uint64](0).OwnedWrite()
 	}
 	return r.made
+}
+
+// Only the stack follows these changes. A Dynamic that reads Title can
+// itself register a PreventPop binding each time it runs.
+func (r *Router) popSignal() *reactive.Signal[struct{}] {
+	if r.popChanged == nil {
+		r.popChanged = reactive.NewSignalFunc(struct{}{}, nil).OwnedWrite()
+	}
+	return r.popChanged
 }
 
 // track subscribes what is being bound to the router's changes.
@@ -341,22 +359,17 @@ func (r *Router) shared(e *routeEntry, p string) []uint64 {
 // to the page shown does nothing. The same path with another query is
 // the same page, keeping its elements, in another entry of the history,
 // and layouts whose part of the path stays stay too.
-func (r *Router) Push(target string) { r.push(target, NavigatePush) }
-
-func (r *Router) push(target string, kind NavigationKind) {
+func (r *Router) Push(target string) {
 	cur := r.current()
 	loc, p, ok := r.resolve(target)
-	if !ok || loc == cur.loc {
+	if !ok || loc == cur.loc || !r.allow(loc, NavigatePush) {
 		return
 	}
-	if !r.allow(cur.loc, loc, kind) {
-		return
-	}
-	cur = r.current()
-	if loc == cur.loc {
-		return
-	}
-	e := &routeEntry{loc: loc, pages: r.shared(cur, p)}
+	r.add(&routeEntry{loc: loc, pages: r.shared(cur, p)})
+}
+
+// add shows entry e after the one shown, forgetting those after it.
+func (r *Router) add(e *routeEntry) {
 	r.entries = append(r.entries[:r.at+1], e)
 	if n := len(r.entries) - maxHistory; n > 0 {
 		r.entries = r.entries[n:]
@@ -366,7 +379,7 @@ func (r *Router) push(target string, kind NavigationKind) {
 	r.step = 1
 	r.changed()
 	if browserHistory != nil {
-		browserHistory.pushed(r)
+		browserHistory.moved(r)
 	}
 }
 
@@ -374,30 +387,18 @@ func (r *Router) push(target string, kind NavigationKind) {
 // entry of the history, as after a page moved: Back does not return to
 // the page replaced. The same path with another query is the same page,
 // keeping its elements, as a search page following what is typed.
-func (r *Router) Replace(target string) { r.replace(target, 0, true) }
+func (r *Router) Replace(target string) { r.replace(target, 0) }
 
 // ReplaceForward is Replace that a PageSlide router slides in from the
 // right, as Push does, with the page replaced sliding away under it: a
 // page the history should not return from, as the first page after a
 // splash or a sign-in. Other transitions show it as Replace does.
-func (r *Router) ReplaceForward(target string) { r.replace(target, 1, true) }
+func (r *Router) ReplaceForward(target string) { r.replace(target, 1) }
 
-func (r *Router) replace(target string, step int, guard bool) {
-	if guard {
-		r.current()
-	}
+func (r *Router) replace(target string, step int) {
 	loc, p, ok := r.resolve(target)
-	if !ok || len(r.entries) > 0 && r.entries[r.at].loc == loc {
+	if !ok || len(r.entries) > 0 && r.entries[r.at].loc == loc || !r.allow(loc, NavigateReplace) {
 		return
-	}
-	if guard {
-		cur := r.entries[r.at]
-		if !r.allow(cur.loc, loc, NavigateReplace) {
-			return
-		}
-		if len(r.entries) > 0 && r.entries[r.at].loc == loc {
-			return
-		}
 	}
 	e := &routeEntry{loc: loc}
 	if len(r.entries) == 0 {
@@ -409,12 +410,59 @@ func (r *Router) replace(target string, step int, guard bool) {
 	r.step = step
 	r.changed()
 	if browserHistory != nil {
-		browserHistory.replaced(r)
+		browserHistory.moved(r)
 	}
 }
 
 // Back shows the page before, if any.
 func (r *Router) Back() { r.Go(-1) }
+
+// userBack goes back n pages as the user asks to, unless a page on the way
+// prevents it (Route.PreventPop): the page shown, if it does, hears of the
+// attempt.
+func (r *Router) userBack(n int) {
+	if cur := r.current(); r.at > 0 && r.prevents(cur) {
+		r.popAttempt()
+		return
+	}
+	for i := r.at - 1; i > max(0, r.at-n); i-- {
+		if r.prevents(r.entries[i]) {
+			return
+		}
+	}
+	r.Go(-n)
+}
+
+// preventingPop returns the innermost page that prevents a pop of e and
+// whether any page of e is live.
+func (r *Router) preventingPop(e *routeEntry, read func(*reactive.Signal[bool]) bool) (*routePage, bool) {
+	live := false
+	for _, id := range slices.Backward(e.pages) {
+		if pg := r.live[id]; pg != nil {
+			live = true
+			if on := pg.preventPop.current(); on != nil && read(on) {
+				return pg, true
+			}
+		}
+	}
+	return nil, live
+}
+
+// prevents reports whether a page of entry e prevents its pop now.
+func (r *Router) prevents(e *routeEntry) bool {
+	pg, _ := r.preventingPop(e, (*reactive.Signal[bool]).Peek)
+	return pg != nil
+}
+
+// popAttempt tells the page shown that the user tried to leave it, if it
+// prevents that.
+func (r *Router) popAttempt() {
+	if pg, _ := r.preventingPop(r.current(), (*reactive.Signal[bool]).Peek); pg != nil {
+		if fn := pg.onPopAttempt.current(); fn != nil {
+			fn()
+		}
+	}
+}
 
 // Forward shows the page after, which Back left, if any.
 func (r *Router) Forward() { r.Go(1) }
@@ -422,50 +470,38 @@ func (r *Router) Forward() { r.Go(1) }
 // Go moves n pages through the history: back for a negative n, forward
 // for a positive one, as far as it goes.
 func (r *Router) Go(n int) {
-	cur := r.current()
+	r.current()
 	at := max(0, min(r.at+n, len(r.entries)-1))
 	if at == r.at {
 		return
 	}
-	target := r.entries[at]
 	kind := NavigateBack
 	if at > r.at {
 		kind = NavigateForward
 	}
-	atBefore := r.at
-	if !r.allow(cur.loc, target.loc, kind) {
-		if r.at == atBefore && r.current() == cur {
-			r.cancelSwipe()
+	if !r.allow(r.entries[at].loc, kind) {
+		// A gesture that asked to go back slides its page back.
+		for _, v := range r.views {
+			if v.giveUp != nil {
+				v.giveUp()
+			}
 		}
-		return
-	}
-	// If BeforeNavigate redirected, follow the approved target entry by
-	// identity if it remains in history (or stop if already there or gone).
-	if at >= len(r.entries) || r.entries[at] != target {
-		idx := slices.Index(r.entries, target)
-		if idx < 0 || idx == r.at {
-			return
-		}
-		at = idx
-	}
-	if at == r.at {
 		return
 	}
 	r.step = at - r.at
-	if browserHistory != nil {
-		browserHistory.went(r, at-r.at)
-	}
 	r.at = at
 	r.changed()
+	if browserHistory != nil {
+		browserHistory.moved(r)
+	}
 }
 
 // browserHistory is the browser tab's history, which the first router of
 // a page in a browser follows (router_js.go), nil elsewhere.
 var browserHistory interface {
 	claim(r *Router, e *engine)
-	pushed(r *Router)
-	replaced(r *Router)
-	went(r *Router, n int)
+	// moved has the tab's history follow r's, which changed.
+	moved(r *Router)
 }
 
 // CanGoBack reports whether there is a page to go back to, and
@@ -664,6 +700,52 @@ func (r *Route) HideTabs[V BoolValue](v V) {
 	bindBool(v, func(on bool) { r.page.hideTabs = on })
 }
 
+// PreventPop keeps the user from going back from this page while v is true,
+// as one with edits not saved: the Back key and its shortcuts, BackButton,
+// a swipe back, Android's back and the back button of the system's stack
+// (SystemStack) call OnPopAttempt instead. It takes a bool, or a function,
+// signal or memo giving one. Router.Back and the router's other methods
+// still leave the page, as an app does once the user agrees. On iOS,
+// UIKit's swipe back in the system's stack is off meanwhile, calling
+// nothing. A browser's own Back button leaves the page, which
+// Router.BeforeNavigate can refuse, and the first page has nothing to go
+// back to.
+func (r *Route) PreventPop[V BoolValue](v V) {
+	on := reactive.NewSignal(false).OwnedWrite()
+	bindBool(v, on.Set)
+	changed := r.router.popSignal()
+	reactive.OnCleanup(changed.Notify)
+	r.page.preventPop.add(on)
+	changed.Notify()
+}
+
+// OnPopAttempt calls fn when the user tries to go back while PreventPop is
+// true. For example, ask whether to discard edits and call Router.Back if
+// the user agrees. In a layout the innermost page preventing the pop gets
+// the attempt.
+func (r *Route) OnPopAttempt(fn func()) {
+	r.page.onPopAttempt.add(fn)
+}
+
+// Dynamic builds a replacement before disposing either it or the old view.
+// The most recent binding whose owner is still live wins.
+type popBindings[T any] []*T
+
+func (b *popBindings[T]) add(v T) {
+	*b = append(*b, &v)
+	reactive.OnCleanup(func() {
+		i := slices.Index(*b, &v)
+		*b = slices.Delete(*b, i, i+1)
+	})
+}
+
+func (b popBindings[T]) current() (v T) {
+	if len(b) > 0 {
+		return *b[len(b)-1]
+	}
+	return v
+}
+
 // Page returns the element holding the page, a column filling the router,
 // for its style.
 func (r *Route) Page() Element { return r.page.el }
@@ -709,10 +791,11 @@ type routeView struct {
 	gone *routePage
 	// peek is the page before, which a gesture going back shows under the
 	// page shown, taken peekX of the way back (router_swipe.go), and
-	// unpeek ends it, nil without one.
+	// unpeek ends it and giveUp slides it back, nil without one.
 	peek   *pagePeek
 	peekX  float32
 	unpeek func(reset bool)
+	giveUp func()
 }
 
 // routePage is a page a view made: its element, what owns its bindings,
@@ -729,7 +812,9 @@ type routePage struct {
 	focus    nodeID
 	focusGen uint32
 	// hideTabs says the page hides the bar of tabs (Route.HideTabs).
-	hideTabs bool
+	hideTabs     bool
+	preventPop   popBindings[*reactive.Signal[bool]]
+	onPopAttempt popBindings[func()]
 }
 
 // pageStyle returns the style of the element holding a page.
@@ -823,17 +908,11 @@ func (v *routeView) update() {
 	r, e := v.r, v.c.e
 	cur := r.current()
 	if v.parent != nil && (len(cur.pages) < v.level || cur.pages[v.level-1] != v.parent.page.id) {
-		if v.unpeek != nil {
-			v.unpeek(true)
-		}
 		return
 	}
 	id := r.pageAt(cur, v.level)
 	if pg := v.pages[id]; pg != nil && id == v.shown {
 		pg.loc.Set(cur.loc)
-		if v.peek != nil && v.peek.settle == nil {
-			v.peekGiveUp()
-		}
 		return
 	}
 	old := v.pages[v.shown]
@@ -918,7 +997,7 @@ func (v *routeView) make(id uint64, cur *routeEntry) *routePage {
 		r.live = map[uint64]*routePage{}
 	}
 	r.live[id] = pg
-	defer func() { m := r.madeSignal(); m.Set(m.Peek() + 1) }()
+	defer r.madeSignal().Notify()
 	pg.owner.Run(func() {
 		c.in(v.stage.id, 0, func() {
 			pg.frame = Column().baseStyle(pageStyle())
@@ -1234,6 +1313,7 @@ func (v *routeView) drop(pg *routePage) {
 	delete(v.pages, pg.id)
 	if v.r.live[pg.id] == pg {
 		delete(v.r.live, pg.id)
+		v.r.madeSignal().Notify()
 	}
 	delete(v.r.layouts, pg.id)
 }
@@ -1251,10 +1331,11 @@ func (r *Router) keys(c *Context) {
 	if platform.MacKeys {
 		back[1], forward[1], mods = KeyBracketLeft, KeyBracketRight, Super
 	}
+	goBack := func() { r.userBack(1) }
 	// Back only while there is a page to go back to: on Android, a back
 	// nothing takes leaves the app.
-	shortcutWhen(c, 0, back[0], func() bool { return r.at > 0 }, r.Back).router = r
-	Shortcut(mods, back[1], r.Back)
+	shortcutWhen(c, 0, back[0], func() bool { return r.at > 0 }, goBack).router = r
+	Shortcut(mods, back[1], goBack)
 	Shortcut(0, forward[0], r.Forward)
 	Shortcut(mods, forward[1], r.Forward)
 }
@@ -1308,13 +1389,13 @@ func ForwardButton(r *Router) Element {
 }
 
 func historyButton(c *Context, r *Router, d int) Element {
-	label, can, dir := "Back", r.CanGoBack, chevronLeft
+	label, can, dir, goes := "Back", r.CanGoBack, chevronLeft, r.userBack
 	if d > 0 {
-		label, can, dir = "Forward", r.CanGoForward, chevronRight
+		label, can, dir, goes = "Forward", r.CanGoForward, chevronRight, r.Go
 	}
 	b := c.add(kindBox).baseStyle(buttonStyle.get(), style.Padding(6, 8)).Focusable().Role(RoleButton).Label(label).Tooltip(label)
 	b.Disabled(func() bool { return !can() })
-	b.OnClick(func() { r.Go(d) })
+	b.OnClick(func() { goes(1) })
 	b.Children(func() { chevron(c, dir).Style(style.Width(16), style.Height(16)) })
 	b.ContextMenu(func(m *Menu) {
 		// The 15 pages nearest, the nearest first.
@@ -1323,7 +1404,7 @@ func historyButton(c *Context, r *Router, d int) Element {
 			if title == "" {
 				title = r.entries[i].loc
 			}
-			m.Item(title).OnClick(func() { r.Go(d * n) })
+			m.Item(title).OnClick(func() { goes(n) })
 		}
 	})
 	return b

@@ -103,44 +103,41 @@ Users move back and forward with:
 In a [right-to-left](right-to-left.md) interface, `Alt+Right` goes back
 and `Alt+Left` forward.
 
-## Guarding navigation
+## Asking before navigation
 
-Set `Router.BeforeNavigate` to inspect or cancel navigation before the router
-leaves the current page. It receives a `ui.NavigationEvent` (`From`, `To`,
-including any query string, and `Kind`: `ui.NavigatePush`, `ui.NavigateReplace`,
-`ui.NavigateBack`, or `ui.NavigateForward`) and returns `true` to allow the
-navigation or `false` to cancel it:
+`BeforeNavigate` is asked before the router goes to another page, whatever
+asks for it: `Push` and the router's other methods, links, the back and
+forward buttons and keys, a swipe back, and a browser's own buttons and
+address bar. It is the place for what holds for many pages, as those that
+need an account:
 
 ```go
 app.router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
-	if ev.To == "/admin" && !app.signedIn.Peek() {
-		app.router.Replace("/login")
+	if strings.HasPrefix(ev.To, "/admin") && !app.signedIn.Peek() {
+		app.next = ev.To
+		app.router.Push("/login")
 		return false
 	}
 	return true
 }
 ```
 
-`BeforeNavigate` runs for programmatic navigation (`Push`, `Replace`,
-`ReplaceForward`, `Back`, `Forward`, `Go`), `ui.Link`, `ui.BackButton`,
-`ui.ForwardButton`, history shortcuts, swipe-back gestures, browser history
-events, and `SystemStack` pops. `NewRouter`'s initial location does not invoke
-it. Because `To` compares the full location string (including any query
-string), parse or match its path if you need to guard a path prefix or ignore
-query parameters.
+`ev.From` and `ev.To` are locations, as `/notes/42?tab=info`, and `ev.Kind`
+is `ui.NavigatePush`, `NavigateReplace`, `NavigateBack` or
+`NavigateForward`. Returning `false` stays on the page shown: a swipe slides
+its page back, and a browser returns to the page's address. Going to another
+page inside it takes the place of what it was asked about, whatever it
+returns, and is not asked about again.
 
-Calling `Push`, `Replace`, `ReplaceForward`, or `Go` inside `BeforeNavigate`
-runs without re-entering `BeforeNavigate`:
-- Return `false` to cancel the original navigation and keep the redirect.
-- Return `true` to continue the original navigation after the redirect; for
-  `Back`, `Forward`, or `Go`, the router moves to the approved target entry if
-  it still exists in history (or stops if already there or removed).
+It answers at once. To ask the user first, return `false`, open a dialog, and
+navigate from there once they agree, with `BeforeNavigate` letting it
+through. To keep edits from a press of Back alone, use
+[`PreventPop`](#phones), which tells iOS ahead that the page stays: in the
+system's stack, a page that `BeforeNavigate` keeps goes off the screen and
+comes back.
 
-When a back gesture (`BeginBack` or an edge swipe) is cancelled by
-`BeforeNavigate` (or redirected on the same page), the page slides back into
-place. On iOS with `SystemStack`, UIKit pops the native screen before notifying
-the router, so vetoing a pop without redirecting pushes the screen back onto
-the navigation stack.
+The page given to `NewRouter` is not asked about, but the one in the address
+a browser opens the app with is.
 
 ## Page transitions
 
@@ -313,3 +310,22 @@ takes a bool, or a signal, memo or function giving one, read as the page
 goes onto the stack. The router's first page shows in the window itself,
 which the bar belongs to, and never hides it (see
 [Interfaces on phones](../mobile/interface.md#tabs-and-stacks)).
+
+A page with edits not saved keeps the user from leaving it by accident with
+`PreventPop`, and asks in `OnPopAttempt`:
+
+```go
+case r.Match("/notes/{id}/edit"):
+	r.PreventPop(app.dirty)
+	r.OnPopAttempt(func() { app.asking.Set(true) }) // a dialog, whose Discard calls app.router.Back()
+	app.editor(r.Param("id"))
+```
+
+`PreventPop` takes a bool, or a signal, memo or function giving one, which
+it follows while the page stays. While it is true, the Back key and its
+shortcuts, `ui.BackButton`, a swipe back, Android's back and the back button
+of the system's stack call `OnPopAttempt` instead of going back, and nothing
+the user goes back with goes past the page from one pushed over it. On iOS,
+UIKit's swipe in the system's stack is off meanwhile. `router.Back()` and
+the router's other methods still leave the page, as does a browser's own Back
+button, which [`BeforeNavigate`](#asking-before-navigation) is asked about.

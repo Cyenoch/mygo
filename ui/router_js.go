@@ -3,47 +3,39 @@
 package ui
 
 import (
-	"slices"
 	"strings"
 	"syscall/js"
+	"time"
+
+	"github.com/egoist/mygo/internal/reactive"
 )
 
 func init() { browserHistory = &tabHistory{} }
-
-type browserOpKind uint8
-
-const (
-	opPush browserOpKind = iota
-	opReplace
-	opGo
-)
-
-type browserOp struct {
-	kind  browserOpKind
-	entry int
-	loc   string
-}
 
 // tabHistory is the history of the browser's tab: the router following
 // it keeps its location in the URL's fragment, as "#/notes/42", and the
 // number of its entry (Router.base + Router.at) in the state of the
 // browser's entry, which tells where the browser's back and forward
-// buttons go among the router's entries.
+// buttons go among the router's entries. The router moves first and the
+// browser follows (sync), or the browser moves and the router follows or,
+// as BeforeNavigate says, stays, which takes the browser back (popped).
 type tabHistory struct {
 	r *Router
 	e *engine
-	// cursor is the browser's current physical mygoEntry index.
-	cursor int
-	// popping records router operations performed during popped() so they
-	// can be reconciled against the browser's shifted cursor.
-	popping   bool
-	popOps    []browserOp
-	ops       []browserOp
-	waitingGo bool
-	waitStale bool
-	waitEntry int
-	waitLoc   string
-	popstate  js.Func
+	// at is the number of the browser's entry, and last the highest it is
+	// known to have.
+	at, last int
+	// going tells that the browser was asked to go to entry to, which its
+	// popstate says it did: what the router does meanwhile waits for it.
+	going bool
+	to    int
+	// pops counts the popstates, and later runs a function once none came
+	// for a moment.
+	pops  int
+	later func(fn func())
+	// popping tells that the router follows the browser (popped).
+	popping  bool
+	popstate js.Func
 }
 
 // stateKey is the property of history.state holding an entry's number.
@@ -65,6 +57,16 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 		return
 	}
 	h.r, h.e = r, e
+	h.later = func(fn func()) {
+		pops := h.pops
+		time.AfterFunc(100*time.Millisecond, func() {
+			e.host.post(func() {
+				if h.r == r && h.pops == pops && !e.closed {
+					e.handle(fn)
+				}
+			})
+		})
+	}
 	if h.popstate.IsUndefined() {
 		h.popstate = js.FuncOf(func(js.Value, []js.Value) any {
 			r, e := h.r, h.e
@@ -81,445 +83,178 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 		})
 		js.Global().Call("addEventListener", "popstate", h.popstate)
 	}
+	r.current()
 	if loc := fragment(); loc != "" {
 		h.popping = true
-		h.popOps = nil
-		r.Replace(loc)
-		h.popOps = nil
+		// BeforeNavigate may write the app's signals, as in a handler.
+		reactive.Handle(func() { r.Replace(loc) })
 		h.popping = false
 	}
-	// Restore base from browser state on reload, then ensure every entry in r has
-	// a backing physical browser slot before any traversal runs.
-	r.current()
-	n, _ := stateEntry(historyState())
-	r.base = n
-	h.ops = nil
-	h.waitingGo = false
-	h.waitStale = false
-	h.waitLoc = ""
-	h.cursor = r.base
-	callHistory("replaceState", r.base, r.entries[0].loc)
-	for i := 1; i < len(r.entries); i++ {
-		h.cursor = r.base + i
-		callHistory("pushState", h.cursor, r.entries[i].loc)
-	}
-	if r.at != len(r.entries)-1 {
-		h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
+	// After a reload, the browser's entry has its number: the entries
+	// before and after it come back as the router's (popped).
+	n, _ := entryNumber(historyState())
+	h.at, h.last, h.going = n, n, false
+	r.base = max(0, n-r.at)
+	h.sync()
+}
+
+func (h *tabHistory) moved(r *Router) {
+	if h.r == r {
+		h.sync()
 	}
 }
 
-func (h *tabHistory) pushed(r *Router) { h.record(r, opPush, r.base+r.at, r.current().loc) }
-
-func (h *tabHistory) replaced(r *Router) { h.record(r, opReplace, r.base+r.at, r.current().loc) }
-
-// went follows the router's Back and Forward: the browser goes as far,
-// and its popstate finds the router there already.
-func (h *tabHistory) went(r *Router, n int) {
-	dest := r.at + n
-	h.record(r, opGo, r.base+dest, r.entries[dest].loc)
-}
-
-func (h *tabHistory) record(r *Router, kind browserOpKind, entry int, loc string) {
-	if h.r != r {
+// sync has the browser's history follow the router's: it writes the
+// entries the browser lacks, in the place of another (replaceState) or
+// after the one before, which drops those that follow (pushState), and
+// goes to the one shown. Where it has to go through the history, it goes
+// on from there once the browser did.
+func (h *tabHistory) sync() {
+	if h.going || h.popping {
 		return
 	}
-	op := browserOp{kind: kind, entry: entry, loc: loc}
-	if h.popping {
-		h.popOps = append(h.popOps, op)
-		return
-	}
-	h.enqueue(op)
-}
-
-// write records the router's entry in the browser's current one
-// (replaceState) or a new one (pushState).
-func (h *tabHistory) write(method string, r *Router) {
-	entry := r.base + r.at
-	h.cursor = entry
-	callHistory(method, entry, r.current().loc)
-}
-
-func callHistory(method string, entry int, loc string) {
-	state := map[string]any{stateKey: entry}
-	js.Global().Get("history").Call(method, state, "", "#"+escapeFragment(loc))
-}
-
-func (h *tabHistory) enqueue(ops ...browserOp) {
-	h.ops = append(h.ops, ops...)
-	h.drain()
-}
-
-func (h *tabHistory) drain() {
-	for len(h.ops) > 0 && !h.waitingGo {
-		op := h.ops[0]
-		h.ops = h.ops[1:]
-		switch op.kind {
-		case opPush:
-			if h.cursor != op.entry-1 {
-				h.ops = append([]browserOp{op}, h.ops...)
-				h.goTo(op.entry-1, "")
-				return
-			}
-			h.cursor = op.entry
-			callHistory("pushState", op.entry, op.loc)
-		case opReplace:
-			if h.cursor != op.entry {
-				h.ops = append([]browserOp{op}, h.ops...)
-				h.goTo(op.entry, "")
-				return
-			}
-			h.cursor = op.entry
-			callHistory("replaceState", op.entry, op.loc)
-		case opGo:
-			if op.entry == h.cursor {
-				continue
-			}
-			h.goTo(op.entry, op.loc)
-			return
-		}
-	}
-}
-
-func (h *tabHistory) goTo(entry int, loc string) {
-	delta := entry - h.cursor
-	if delta == 0 {
-		return
-	}
-	h.waitingGo = true
-	h.waitStale = false
-	h.waitEntry = entry
-	h.waitLoc = loc
-	js.Global().Get("history").Call("go", delta)
-}
-
-// popped shows the router's entry the browser went to: by its number,
-// where the router has it; next to the router's first or last entry, as
-// after a reload, where the router had none before, a new one there; and
-// a location typed into the address bar, as a page pushed.
-func (h *tabHistory) popped(state js.Value, loc string) {
 	r := h.r
+	// A location typed in drops the browser's entries after it, the
+	// router's among them: they follow its last.
+	r.base = min(r.base, h.last+1)
+	for i, e := range r.entries {
+		if e.inTab {
+			continue
+		}
+		n, final := r.base+i, i == len(r.entries)-1
+		// The browser's entries after the router's last go as it is pushed.
+		if h.last >= n && (i == 0 || h.at != n-1 && (!final || h.last == n)) {
+			if !h.goTo(n) {
+				return
+			}
+			h.write("replaceState", n, e.loc)
+		} else {
+			if !h.goTo(n - 1) {
+				return
+			}
+			h.write("pushState", n, e.loc)
+			h.drop(n + 1)
+		}
+		e.inTab = true
+	}
+	h.goTo(r.base + r.at)
+}
+
+// goTo takes the browser to entry n and reports whether it is there
+// already: else popped goes on, once it is.
+func (h *tabHistory) goTo(n int) bool {
+	if n == h.at {
+		return true
+	}
+	history := js.Global().Get("history")
+	if h.at-n >= history.Get("length").Int() {
+		// Browsers keep fewer entries than a router (50, in Chrome), and
+		// go nowhere past their first: this one takes the place of n.
+		h.write("replaceState", n, h.r.entries[n-h.r.base].loc)
+		return true
+	}
+	h.going, h.to = true, n
+	history.Call("go", n-h.at)
+	return false
+}
+
+// write records entry n, of location loc, in the browser's current one
+// (replaceState) or a new one (pushState).
+func (h *tabHistory) write(method string, n int, loc string) {
+	js.Global().Get("history").Call(method, map[string]any{stateKey: n}, "", "#"+loc)
+	h.at, h.last = n, max(h.last, n)
+}
+
+// drop notes that the browser forgot its entries from the n-th on.
+func (h *tabHistory) drop(n int) {
+	h.last = n - 1
+	for _, e := range h.r.entries[min(max(0, n-h.r.base), len(h.r.entries)):] {
+		e.inTab = false
+	}
+}
+
+// popped has the router follow the browser, which went to another of its
+// entries, with its own buttons or as sync asked, or to a location typed
+// into the address bar, which has no number. Where the router does not
+// follow, sync takes the browser back. A user going elsewhere just as the
+// browser goes where sync asked is taken back too, once it stands still:
+// asked again at once, it could go both ways in turn.
+func (h *tabHistory) popped(state js.Value, loc string) {
 	if loc == "" {
 		loc = "/"
 	}
-	entryNum, hasEntry := stateEntry(state)
-	var carried []browserOp
-	if h.waitingGo {
-		if hasEntry && entryNum == h.waitEntry && (h.waitLoc == "" || sameFragment(loc, h.waitLoc)) {
-			stale := h.waitStale
-			h.waitingGo = false
-			h.waitStale = false
-			h.waitLoc = ""
-			h.cursor = entryNum
-			h.drain()
-			if stale && !h.waitingGo && h.cursor != r.base+r.at {
-				h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
-			}
-			return
-		}
-		if !hasEntry && h.waitEntry >= h.cursor+1 {
-			// Manual edit overwrote forward slots including the pending target.
-			h.waitingGo = false
-			h.waitStale = false
-			h.waitLoc = ""
-		} else {
-			// Unexpected popstate arrived before the in-flight traversal settled: keep
-			// tracking that pending callback via waitStale, and carry queued writes.
-			h.waitStale = true
-		}
-		for _, op := range h.ops {
-			if isWriteOp(op) {
-				carried = append(carried, op)
-			}
-		}
-		h.ops = nil
-	}
-	curBefore := r.current()
-	atBefore, baseBefore := r.at, r.base
-	staleSlot := hasEntry && hasPendingWriteAt(carried, entryNum)
-	guardStart := len(carried)
-	browserPos := entryNum
-	if !hasEntry {
-		browserPos = h.cursor + 1
-	}
-	h.cursor = browserPos
-
-	h.popping = true
-	h.popOps = carried
-	defer func() {
-		h.popping = false
-		h.popOps = nil
-	}()
-
-	if !hasEntry {
-		fallbackLoc := curBefore.loc
-		resolved, _, ok := r.resolve(loc)
-		if ok {
-			loc = resolved
-			r.push(loc, NavigatePush)
-			if len(h.popOps) == 1 && h.popOps[0].kind == opPush && r.base+r.at == browserPos && sameFragment(r.current().loc, loc) && !h.waitingGo {
-				h.enqueue(browserOp{kind: opReplace, entry: r.base + r.at, loc: r.current().loc})
-				return
-			}
-			fallbackLoc = loc
-		}
-		if h.waitingGo {
-			stampLoc := fallbackLoc
-			if browserPos >= r.base && browserPos < r.base+len(r.entries) {
-				stampLoc = r.entries[browserPos-r.base].loc
-			}
-			callHistory("replaceState", browserPos, stampLoc)
-			if len(h.popOps) == 0 && browserPos > r.base+len(r.entries)-1 {
-				h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
-				return
-			}
-		}
-		if len(h.popOps) == 0 && r.base == baseBefore && r.at == atBefore && r.current() == curBefore {
-			h.restoreManual(r, browserPos, fallbackLoc)
-			return
-		}
-		h.reconcile(r, browserPos, fallbackLoc, true)
+	h.pops++
+	n, numbered := entryNumber(state)
+	if numbered && h.going && n != h.to {
+		h.at, h.last = n, max(h.last, n)
+		h.later(func() { h.going = false; h.sync() })
 		return
 	}
-
-	resolved, _, ok := r.resolve(loc)
-	if !ok {
-		if browserPos == baseBefore+atBefore {
-			h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: curBefore.loc})
-		} else {
-			h.enqueue(browserOp{kind: opGo, entry: baseBefore + atBefore, loc: curBefore.loc})
-		}
-		return
-	}
-	loc = resolved
-
-	k := entryNum - r.base
-	switch {
-	case k >= 0 && k < len(r.entries) && sameFragment(r.entries[k].loc, loc):
-		r.Go(k - r.at)
-	case staleSlot:
-		// An unflushed write targets entryNum, so the browser's old entry is stale.
-	case k == -1:
-		if r.allow(curBefore.loc, loc, NavigateBack) {
-			switch idx := entryNum - r.base; {
-			case idx == -1:
-				e := &routeEntry{loc: loc}
-				e.pages = r.shared(r.entries[0], escapedPathOf(loc))
-				r.entries = append([]*routeEntry{e}, r.entries...)
-				r.base--
-				r.at, r.step = 0, -1
-				r.changed()
-			case idx >= 0 && idx < len(r.entries) && sameFragment(r.entries[idx].loc, loc):
-				if idx != r.at {
-					r.step = idx - r.at
-					r.at = idx
-					r.changed()
-				}
-			default:
-				r.entries, r.at, r.base = []*routeEntry{{loc: loc}}, 0, entryNum
-				r.step = 0
-				r.changed()
-			}
-		}
-	case k == len(r.entries):
-		if r.allow(curBefore.loc, loc, NavigateForward) && !hasPushAtOrBefore(h.popOps[guardStart:], entryNum) {
-			switch idx := entryNum - r.base; {
-			case idx == len(r.entries):
-				last := r.entries[len(r.entries)-1]
-				e := &routeEntry{loc: loc, pages: r.shared(last, escapedPathOf(loc))}
-				r.entries = append(r.entries, e)
-				if n := len(r.entries) - maxHistory; n > 0 {
-					r.entries = r.entries[n:]
-					r.base += n
-				}
-				r.at = len(r.entries) - 1
-				r.step = 1
-				r.changed()
-			case idx >= 0 && idx < len(r.entries) && sameFragment(r.entries[idx].loc, loc) && idx != r.at:
-				r.step = idx - r.at
-				r.at = idx
-				r.changed()
-			}
-		}
-	default:
-		kind := NavigateForward
-		if k < r.at {
-			kind = NavigateBack
-		} else if k == r.at {
-			kind = NavigateReplace
-		}
-		if r.allow(curBefore.loc, loc, kind) && !hasPushAtOrBefore(h.popOps[guardStart:], entryNum) {
-			if idx := entryNum - r.base; idx < 0 || idx >= len(r.entries) || !sameFragment(r.entries[idx].loc, loc) {
-				// Out of what the router knows: the entry starts its history anew.
-				r.entries, r.at, r.base = []*routeEntry{{loc: loc}}, 0, entryNum
-				r.step = 0
-				r.changed()
-			} else if idx != r.at {
-				r.step = idx - r.at
-				r.at = idx
-				r.changed()
-			}
-		}
-	}
-
-	if !slices.ContainsFunc(h.popOps, isWriteOp) && r.base+r.at == browserPos && sameFragment(r.current().loc, loc) {
-		return
-	}
-	if len(h.popOps) == 0 && r.base == baseBefore && r.at == atBefore && r.current() == curBefore {
-		if browserPos == baseBefore+atBefore {
-			h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: r.current().loc})
-			return
-		}
-		h.enqueue(browserOp{kind: opGo, entry: baseBefore + atBefore, loc: curBefore.loc})
-		return
-	}
-	h.reconcile(r, browserPos, loc, false)
-}
-
-func isWriteOp(op browserOp) bool { return op.kind == opPush || op.kind == opReplace }
-
-func hasPendingWriteAt(ops []browserOp, entry int) bool {
-	for _, op := range ops {
-		if (op.kind == opReplace && op.entry == entry) || (op.kind == opPush && op.entry <= entry) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasPushAtOrBefore(ops []browserOp, entry int) bool {
-	for _, op := range ops {
-		if op.kind == opPush && op.entry <= entry {
-			return true
-		}
-	}
-	return false
-}
-
-func sameFragment(a, b string) bool {
-	return a == b || escapeFragment(a) == escapeFragment(b)
-}
-
-func escapeFragment(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' || c == '`' {
-			if b.Len() == 0 {
-				b.Grow(len(s) + 8)
-				b.WriteString(s[:i])
-			}
-			const hex = "0123456789ABCDEF"
-			b.WriteByte('%')
-			b.WriteByte(hex[c>>4])
-			b.WriteByte(hex[c&0x0f])
-		} else if b.Len() > 0 {
-			b.WriteByte(c)
-		}
-	}
-	if b.Len() == 0 {
-		return s
-	}
-	return b.String()
-}
-
-// compactWrites collapses h.popOps into an ordered write plan that preserves
-// push truncation and latest replacements, even outside r's retained window.
-func compactWrites(ops []browserOp) []browserOp {
-	var plan []browserOp
-	for _, op := range ops {
-		switch op.kind {
-		case opPush:
-			plan = slices.DeleteFunc(plan, func(w browserOp) bool { return w.entry >= op.entry })
-			plan = append(plan, op)
-		case opReplace:
-			if i := slices.IndexFunc(plan, func(w browserOp) bool { return w.entry == op.entry }); i >= 0 {
-				plan[i].loc = op.loc
-			} else {
-				plan = append(plan, op)
-			}
-		}
-	}
-	return plan
-}
-
-// restoreManual repairs browser history after a manual hash navigation at
-// browserPos was blocked or superseded: any truncated retained suffix is
-// reconstructed, or an out-of-range slot is tagged with loc before returning to r.
-func (h *tabHistory) restoreManual(r *Router, browserPos int, loc string) {
-	firstSlot, lastSlot := r.base, r.base+len(r.entries)-1
-	if browserPos >= firstSlot && browserPos <= lastSlot {
-		h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: r.entries[browserPos-r.base].loc})
-		for s := browserPos + 1; s <= lastSlot; s++ {
-			h.enqueue(browserOp{kind: opPush, entry: s, loc: r.entries[s-r.base].loc})
-		}
+	asked := h.going
+	h.going = false
+	if numbered {
+		h.at, h.last = n, max(h.last, n)
 	} else {
-		h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: loc})
+		n = h.at + 1
+		h.drop(n)
+		h.write("replaceState", n, loc)
 	}
-	h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
+	if !numbered || !asked {
+		h.popping = true
+		h.follow(n, loc, numbered)
+		h.popping = false
+	}
+	h.sync()
 }
 
-// reconcile aligns browser history slots and cursor with r after
-// BeforeNavigate redirected or pending writes overlapped popped().
-func (h *tabHistory) reconcile(r *Router, browserPos int, loc string, manual bool) {
-	plan := compactWrites(h.popOps)
-	if len(plan) == 0 {
-		// Pure traversal (e.g. Go/Back/Forward inside BeforeNavigate).
-		if manual {
-			h.restoreManual(r, browserPos, loc)
-			return
-		}
-		h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
+// follow shows the router's entry n: one it has; next to its first or
+// last, as after a reload, where it had none before, a new one there; and
+// a location typed, as a page pushed.
+func (h *tabHistory) follow(n int, loc string, numbered bool) {
+	r := h.r
+	k := n - r.base
+	if !numbered {
+		r.Push(loc)
 		return
 	}
-
-	if manual {
-		firstSlot, lastSlot := r.base, r.base+len(r.entries)-1
-		start := browserPos
-		for _, w := range plan {
-			if w.entry < start {
-				start = w.entry
-			}
-		}
-		if start <= lastSlot {
-			start = max(start, firstSlot)
-			if start == browserPos {
-				h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: r.entries[browserPos-r.base].loc})
-				start++
-			} else if start > firstSlot {
-				h.enqueue(browserOp{kind: opGo, entry: start - 1})
-			} else {
-				h.enqueue(
-					browserOp{kind: opGo, entry: firstSlot},
-					browserOp{kind: opReplace, entry: firstSlot, loc: r.entries[0].loc},
-				)
-				start = firstSlot + 1
-			}
-			for s := start; s <= lastSlot; s++ {
-				h.enqueue(browserOp{kind: opPush, entry: s, loc: r.entries[s-r.base].loc})
-			}
-			if r.base+r.at != lastSlot {
-				h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
-			}
-			return
-		}
-		h.enqueue(browserOp{kind: opReplace, entry: browserPos, loc: loc})
-		h.enqueue(plan...)
-		h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
+	if k >= 0 && k < len(r.entries) {
+		r.Go(k - r.at)
 		return
 	}
-
-	h.enqueue(plan...)
-	if !h.waitingGo && len(h.ops) == 0 && h.cursor == r.base+r.at {
+	kind := NavigateForward
+	if k < 0 {
+		kind = NavigateBack
+	}
+	loc, p, ok := r.resolve(loc)
+	if !ok || !r.allow(loc, kind) {
 		return
 	}
-	h.enqueue(browserOp{kind: opGo, entry: r.base + r.at, loc: r.current().loc})
+	e := &routeEntry{loc: loc, inTab: true}
+	switch k {
+	case -1:
+		e.pages = r.shared(r.entries[0], p)
+		r.entries = append([]*routeEntry{e}, r.entries...)
+		r.base--
+		r.at, r.step = 0, -1
+		r.changed()
+	case len(r.entries):
+		r.at = k - 1
+		e.pages = r.shared(r.entries[r.at], p)
+		r.add(e)
+	default:
+		// Out of what the router knows: the entry starts its history anew.
+		r.entries, r.at, r.base = []*routeEntry{e}, 0, n
+		r.step = 0
+		r.changed()
+	}
 }
 
-func stateEntry(state js.Value) (int, bool) {
-	if state.Type() == js.TypeObject && state.Get(stateKey).Type() == js.TypeNumber {
-		return state.Get(stateKey).Int(), true
+// entryNumber returns the number of the entry with state, if it has one.
+func entryNumber(state js.Value) (int, bool) {
+	if state.Type() != js.TypeObject || state.Get(stateKey).Type() != js.TypeNumber {
+		return 0, false
 	}
-	return 0, false
+	return state.Get(stateKey).Int(), true
 }
 
 // historyState returns history.state.
