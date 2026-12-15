@@ -103,6 +103,45 @@ Users move back and forward with:
 In a [right-to-left](right-to-left.md) interface, `Alt+Right` goes back
 and `Alt+Left` forward.
 
+## Guarding navigation
+
+Set `Router.BeforeNavigate` to inspect or cancel navigation before the router
+leaves the current page. It receives a `ui.NavigationEvent` (`From`, `To`,
+including any query string, and `Kind`: `ui.NavigatePush`, `ui.NavigateReplace`,
+`ui.NavigateBack`, or `ui.NavigateForward`) and returns `true` to allow the
+navigation or `false` to cancel it:
+
+```go
+app.router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
+	if ev.To == "/admin" && !app.signedIn.Peek() {
+		app.router.Replace("/login")
+		return false
+	}
+	return true
+}
+```
+
+`BeforeNavigate` runs for programmatic navigation (`Push`, `Replace`,
+`ReplaceForward`, `Back`, `Forward`, `Go`), `ui.Link`, `ui.BackButton`,
+`ui.ForwardButton`, history shortcuts, swipe-back gestures, browser history
+events, and `SystemStack` pops. `NewRouter`'s initial location does not invoke
+it. Because `To` compares the full location string (including any query
+string), parse or match its path if you need to guard a path prefix or ignore
+query parameters.
+
+Calling `Push`, `Replace`, `ReplaceForward`, or `Go` inside `BeforeNavigate`
+runs without re-entering `BeforeNavigate`:
+- Return `false` to cancel the original navigation and keep the redirect.
+- Return `true` to continue the original navigation after the redirect; for
+  `Back`, `Forward`, or `Go`, the router moves to the approved target entry if
+  it still exists in history (or stops if already there or removed).
+
+When a back gesture (`BeginBack` or an edge swipe) is cancelled by
+`BeforeNavigate` (or redirected on the same page), the page slides back into
+place. On iOS with `SystemStack`, UIKit pops the native screen before notifying
+the router, so vetoing a pop without redirecting pushes the screen back onto
+the navigation stack.
+
 ## Page transitions
 
 `Router.Transition` chooses how pages replace each other:

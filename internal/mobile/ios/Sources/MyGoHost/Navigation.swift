@@ -414,7 +414,7 @@ final class Navigation: NSObject, UINavigationControllerDelegate, UITabBarContro
 
     /// cover leaves in vc a snapshot of what the window shows, over it.
     private func cover(_ vc: ScreenController, _ w: HostWindow) {
-        uncover(vc)
+        if vc.snapshot != nil { return }
         guard w.superview === vc.view, !w.isHidden, let s = w.snapshotView(afterScreenUpdates: false) else { return }
         s.frame = w.frame
         s.autoresizingMask = [.flexibleWidth, .flexibleHeight]

@@ -92,6 +92,15 @@ type Router struct {
 	// Elsewhere, as on desktops and in browsers, it changes nothing.
 	SystemStack bool
 
+	// BeforeNavigate is called before the router moves to another page,
+	// returning true to allow the navigation or false to cancel it. It runs
+	// on Push, Replace, ReplaceForward, Back, Forward, Go, Links,
+	// BackButton, ForwardButton, history shortcuts, swipe-back, browser
+	// history navigation, and SystemStack pops; NewRouter does not call it.
+	// Calling Push, Replace, ReplaceForward or Go inside BeforeNavigate
+	// redirects without invoking BeforeNavigate recursively.
+	BeforeNavigate func(NavigationEvent) bool
+
 	entries []*routeEntry
 	at      int
 	// base numbers entries[0] among all the entries the history had, as
@@ -116,7 +125,31 @@ type Router struct {
 	// step is the way the latest navigation went in the history, which
 	// PageSlide slides by: forward (Push, Forward, ReplaceForward) above 0,
 	// back below, and 0 in place (Replace).
-	step int
+	step       int
+	navigating bool
+}
+
+// NavigationKind is what started a Router navigation (NavigationEvent).
+type NavigationKind uint8
+
+const (
+	// NavigatePush is Push, or clicking a Link to a path.
+	NavigatePush NavigationKind = iota
+	// NavigateReplace is Replace or ReplaceForward.
+	NavigateReplace
+	// NavigateBack is Back, Go with a negative step, or a back swipe,
+	// key, button or system stack pop.
+	NavigateBack
+	// NavigateForward is Forward, Go with a positive step, or a forward
+	// key or button.
+	NavigateForward
+)
+
+// NavigationEvent is passed to Router.BeforeNavigate before a navigation.
+type NavigationEvent struct {
+	From string
+	To   string
+	Kind NavigationKind
 }
 
 // PageTransition is how a Router's pages replace each other.
@@ -191,8 +224,18 @@ const (
 // NewRouter returns a router showing the page at path.
 func NewRouter(path string) *Router {
 	r := &Router{}
-	r.Replace(path)
+	r.replace(path, 0, false)
 	return r
+}
+
+// allow checks BeforeNavigate for a navigation from old to dst.
+func (r *Router) allow(old, dst string, kind NavigationKind) bool {
+	if r.BeforeNavigate == nil || r.navigating {
+		return true
+	}
+	r.navigating = true
+	defer func() { r.navigating = false }()
+	return r.BeforeNavigate(NavigationEvent{From: old, To: dst, Kind: kind})
 }
 
 // signal returns the signal that changes with the router.
@@ -298,10 +341,19 @@ func (r *Router) shared(e *routeEntry, p string) []uint64 {
 // to the page shown does nothing. The same path with another query is
 // the same page, keeping its elements, in another entry of the history,
 // and layouts whose part of the path stays stay too.
-func (r *Router) Push(target string) {
+func (r *Router) Push(target string) { r.push(target, NavigatePush) }
+
+func (r *Router) push(target string, kind NavigationKind) {
 	cur := r.current()
 	loc, p, ok := r.resolve(target)
 	if !ok || loc == cur.loc {
+		return
+	}
+	if !r.allow(cur.loc, loc, kind) {
+		return
+	}
+	cur = r.current()
+	if loc == cur.loc {
 		return
 	}
 	e := &routeEntry{loc: loc, pages: r.shared(cur, p)}
@@ -322,18 +374,30 @@ func (r *Router) Push(target string) {
 // entry of the history, as after a page moved: Back does not return to
 // the page replaced. The same path with another query is the same page,
 // keeping its elements, as a search page following what is typed.
-func (r *Router) Replace(target string) { r.replace(target, 0) }
+func (r *Router) Replace(target string) { r.replace(target, 0, true) }
 
 // ReplaceForward is Replace that a PageSlide router slides in from the
 // right, as Push does, with the page replaced sliding away under it: a
 // page the history should not return from, as the first page after a
 // splash or a sign-in. Other transitions show it as Replace does.
-func (r *Router) ReplaceForward(target string) { r.replace(target, 1) }
+func (r *Router) ReplaceForward(target string) { r.replace(target, 1, true) }
 
-func (r *Router) replace(target string, step int) {
+func (r *Router) replace(target string, step int, guard bool) {
+	if guard {
+		r.current()
+	}
 	loc, p, ok := r.resolve(target)
 	if !ok || len(r.entries) > 0 && r.entries[r.at].loc == loc {
 		return
+	}
+	if guard {
+		cur := r.entries[r.at]
+		if !r.allow(cur.loc, loc, NavigateReplace) {
+			return
+		}
+		if len(r.entries) > 0 && r.entries[r.at].loc == loc {
+			return
+		}
 	}
 	e := &routeEntry{loc: loc}
 	if len(r.entries) == 0 {
@@ -358,16 +422,41 @@ func (r *Router) Forward() { r.Go(1) }
 // Go moves n pages through the history: back for a negative n, forward
 // for a positive one, as far as it goes.
 func (r *Router) Go(n int) {
-	r.current()
+	cur := r.current()
 	at := max(0, min(r.at+n, len(r.entries)-1))
-	if at != r.at {
-		r.step = at - r.at
-		if browserHistory != nil {
-			browserHistory.went(r, at-r.at)
-		}
-		r.at = at
-		r.changed()
+	if at == r.at {
+		return
 	}
+	target := r.entries[at]
+	kind := NavigateBack
+	if at > r.at {
+		kind = NavigateForward
+	}
+	atBefore := r.at
+	if !r.allow(cur.loc, target.loc, kind) {
+		if r.at == atBefore && r.current() == cur {
+			r.cancelSwipe()
+		}
+		return
+	}
+	// If BeforeNavigate redirected, follow the approved target entry by
+	// identity if it remains in history (or stop if already there or gone).
+	if at >= len(r.entries) || r.entries[at] != target {
+		idx := slices.Index(r.entries, target)
+		if idx < 0 || idx == r.at {
+			return
+		}
+		at = idx
+	}
+	if at == r.at {
+		return
+	}
+	r.step = at - r.at
+	if browserHistory != nil {
+		browserHistory.went(r, at-r.at)
+	}
+	r.at = at
+	r.changed()
 }
 
 // browserHistory is the browser tab's history, which the first router of
@@ -734,11 +823,17 @@ func (v *routeView) update() {
 	r, e := v.r, v.c.e
 	cur := r.current()
 	if v.parent != nil && (len(cur.pages) < v.level || cur.pages[v.level-1] != v.parent.page.id) {
+		if v.unpeek != nil {
+			v.unpeek(true)
+		}
 		return
 	}
 	id := r.pageAt(cur, v.level)
 	if pg := v.pages[id]; pg != nil && id == v.shown {
 		pg.loc.Set(cur.loc)
+		if v.peek != nil && v.peek.settle == nil {
+			v.peekGiveUp()
+		}
 		return
 	}
 	old := v.pages[v.shown]

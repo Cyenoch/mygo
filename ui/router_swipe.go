@@ -113,7 +113,17 @@ func (f *fingers) swipeTo(x float32) {
 func (f *fingers) giveUpSwipe() {
 	if v := f.swipe; v != nil {
 		f.swipe = nil
-		if v.peek != nil {
+		if v.peek != nil && v.peek.settle == nil {
+			v.peekGiveUp()
+		}
+	}
+}
+
+// cancelSwipe slides any peeking page back over the previous page when
+// going back was cancelled.
+func (r *Router) cancelSwipe() {
+	for _, v := range r.views {
+		if v.peek != nil && v.peek.settle == nil {
 			v.peekGiveUp()
 		}
 	}

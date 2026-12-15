@@ -80,6 +80,28 @@ func (app *notesApp) sidebar() {
 
 在[从右到左](right-to-left.md)的界面中，`Alt+Right` 后退，`Alt+Left` 前进。
 
+## 导航守卫
+
+设置 `Router.BeforeNavigate` 可以在路由器离开当前页面前检查或取消导航。它接收 `ui.NavigationEvent`（包含 `From`、含查询字符串的完整目标地址 `To`，以及 `Kind`：`ui.NavigatePush`、`ui.NavigateReplace`、`ui.NavigateBack` 或 `ui.NavigateForward`），返回 `true` 允许导航，返回 `false` 取消导航：
+
+```go
+app.router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
+	if ev.To == "/admin" && !app.signedIn.Peek() {
+		app.router.Replace("/login")
+		return false
+	}
+	return true
+}
+```
+
+`BeforeNavigate` 会在编程导航（`Push`、`Replace`、`ReplaceForward`、`Back`、`Forward`、`Go`）、`ui.Link`、`ui.BackButton`、`ui.ForwardButton`、历史快捷键、滑动返回手势、浏览器历史事件以及 `SystemStack` 出栈时触发。`NewRouter` 设置初始页面时不触发它。因为 `To` 包含查询字符串的完整地址，如需拦截整个路径前缀或忽略查询参数，请先解析或匹配其中的路径部分。
+
+在 `BeforeNavigate` 内部调用 `Push`、`Replace`、`ReplaceForward` 或 `Go` 时不会再次递归触发 `BeforeNavigate`：
+- 返回 `false` 会取消原导航，仅保留重定向结果。
+- 返回 `true` 则在重定向后继续原导航；对于 `Back`、`Forward` 或 `Go`，只要原目标条目仍在历史记录中，路由器就会前往该已批准的目标条目（若已在该条目或已被移除则停止）。
+
+当返回手势（`BeginBack` 或边缘滑动）被 `BeforeNavigate` 取消（或在同页面上发生重定向）时，页面会滑回原位。在启用 `SystemStack` 的 iOS 上，UIKit 会先弹出原生页面再通知路由器，因此在不重定向的情况下取消出栈时会将该页面重新压回导航栈。
+
 ## 页面过渡
 
 `Router.Transition` 选择页面如何相互替换：

@@ -164,12 +164,30 @@ func (st *routerStack) popped(n int) {
 	if n < 1 || n >= len(st.sent) {
 		return
 	}
+	r := st.router
+	want := n - 1
+	if r.at <= want {
+		return
+	}
+	atBefore, curBefore := r.at, r.current()
+	r.Go(want - r.at)
+	if r.at == atBefore && r.current() == curBefore {
+		if r.stackMoves {
+			// UIKit already popped the screen(s) before notifying Go;
+			// re-sync the native stack so it matches Go's retained entry.
+			st.due = true
+			if f, ok := st.e.touch.(*fingers); ok {
+				f.titleScrollTold = false
+			}
+			st.surface.SetStack(st.sent)
+			st.e.mark(st.e.root, dirtyPaint)
+			st.e.wake()
+		}
+		return
+	}
 	st.due = true
 	if f, ok := st.e.touch.(*fingers); ok {
 		f.titleScrollTold = false
-	}
-	if r := st.router; r.at >= n-1 {
-		r.Go(n - 1 - r.at)
 	}
 	st.e.mark(st.e.root, dirtyPaint)
 	st.e.wake()
