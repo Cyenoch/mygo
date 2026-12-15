@@ -63,6 +63,58 @@ func TestRouteTransition(t *testing.T) {
 	}
 }
 
+func TestRouteAnimation(t *testing.T) {
+	r := NewRouter("/home")
+	r.Transition = PageSlide
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/detail") {
+				rt.Animation(Animation{Duration: 200 * time.Millisecond, Ease: Linear})
+			}
+			Text(rt.Path())
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/detail")
+	tt.Advance(84 * time.Millisecond) // 100 ms with Advance's frame
+	if x := box(t, tt, "/detail").X; x != 200 {
+		t.Fatalf("halfway in at %v, want 200", x)
+	}
+	tt.Advance(100 * time.Millisecond)
+	r.Back()
+	tt.Advance(84 * time.Millisecond)
+	if x := box(t, tt, "/detail").X; x != 200 {
+		t.Errorf("halfway back at %v, want 200", x)
+	}
+}
+
+func TestRouteBackThenReplaceQuery(t *testing.T) {
+	r := NewRouter("/list")
+	r.Transition = PageSlide
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/detail") {
+				rt.Transition(PageNone)
+				Button("Save").OnClick(func() {
+					r.Back()
+					r.Replace("?saved=1")
+				})
+			} else {
+				Text(func() string { return "Saved " + rt.Query("saved") })
+			}
+		})
+	}, 400, 300)
+	defer tt.Close()
+	r.Push("/detail")
+	tt.Frame()
+	if err := tt.Click("Save"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("Saved 1") || tt.Animating() {
+		t.Errorf("back with a new query: %q, animating %v", tt.Texts(), tt.Animating())
+	}
+}
+
 func TestRouteTransitionDefaults(t *testing.T) {
 	r := NewRouter("/home")
 	r.Transition = PageSlide

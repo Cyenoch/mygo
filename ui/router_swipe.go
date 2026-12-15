@@ -121,7 +121,7 @@ func (f *fingers) giveUpSwipe() {
 }
 
 // backGesture follows Android's predictive back. Letting go goes back
-// with the back key, which commits it (routeView.update); or it comes as
+// with the back key, which commits it (routeView.showPage); or it comes as
 // cancelled.
 func (f *fingers) backGesture(ev platform.SurfaceEvent) bool {
 	switch ev.Text {

@@ -56,9 +56,8 @@ returns the page's column element if you want to style it.
 - `Replace(target)` replaces the current history entry without adding a
   new one.
 - `ReplaceForward(target)` replaces it too, but goes forward as `Push`
-  does under `ui.PageSlide`, sliding the page in: for a page Back should
-  not return from, as the first page after a splash or a sign-in. Under
-  other transitions it is `Replace`.
+  does under `ui.PageSlide` and `ui.PageSlideFade`. Use it for the first
+  page after a splash or a sign-in. Under other transitions it is `Replace`.
 - `Back()`, `Forward()` and `Go(n)` move through the history.
 - A [`ui.Link`](link.md) whose target is a path navigates within its
   enclosing router: `ui.Link("Open note", "/notes/42")`.
@@ -138,10 +137,15 @@ transition (`tt.Advance(time.Second)`) or use `PageNone` before clicking
 in the new page.
 
 In `Router.View`, call `r.Transition(ui.PageSlide)` or `r.Animation(ui.Snappy)`
-to override either setting for one page. The page coming in sets the
-transition and animation on `Push`, `Forward` and `Replace`. Going back
-uses the page going out. Use `r.Transition(ui.PageNone)` for an instant
-change in both directions.
+to override either setting for one page. The page inherits each setting
+you omit. `Push`, `Forward`, `Replace` and `ReplaceForward` use the
+incoming page’s settings. `Back` uses the outgoing page’s settings.
+Even across several entries, `Go(n)` uses the destination for positive
+`n` and the page you leave for negative `n`.
+
+`r.Transition(ui.PageAuto)` chooses the transition by path.
+`r.Transition(ui.PageNone)` makes entering the page and going back from
+it instant. Pushing another page uses that next page’s settings.
 
 ## Browser history
 
