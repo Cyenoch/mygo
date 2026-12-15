@@ -260,17 +260,17 @@ func (d *webDev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p = p[len(base):]
 	}
-	if c.WebBasePath != "" && path.Ext(strings.TrimRight(p, "/")) == "" {
-		p = "/"
+	iconName := ""
+	if icon != nil {
+		iconName = "icon" + filepath.Ext(c.Icon)
 	}
-	switch p {
-	case "/", "/index.html":
-		iconName := ""
-		if icon != nil {
-			iconName = "icon" + filepath.Ext(c.Icon)
-		}
+	page := func() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(webPage(c, "app.wasm", iconName, true, d.locale)))
+	}
+	switch p {
+	case "", "/", "/index.html":
+		page()
 	case "/wasm_exec.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write(d.loader)
@@ -278,11 +278,16 @@ func (d *webDev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/wasm")
 		_, _ = w.Write(wasm)
 	default:
-		if icon != nil && p == "/icon"+filepath.Ext(c.Icon) {
+		switch {
+		case icon != nil && p == "/"+iconName:
 			_, _ = w.Write(icon)
-			return
+		// A route of the app: what a tab opens, as "/files/a.md", but not
+		// a file a page asks for, which is missing.
+		case c.WebBasePath != "" && (path.Ext(strings.TrimRight(p, "/")) == "" || strings.Contains(r.Header.Get("Accept"), "text/html")):
+			page()
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}
 }
 

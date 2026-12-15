@@ -28,11 +28,20 @@ type tabHistory struct {
 // stateKey is the property of history.state holding an entry's number.
 const stateKey = "mygoEntry"
 
-// Use the browser's URL serializer so a popstate matches the stored query.
-func (*tabHistory) search(query string) string {
+// query returns a query, from its "?", as the browser's URL gives it back,
+// for the locations of popstate to be those of the router's entries: the
+// path's and the fragment's escape other characters.
+func (*tabHistory) query(mode HistoryMode, query string) string {
+	if mode == HistoryMemory {
+		return query
+	}
 	u := js.Global().Get("URL").New("https://localhost/")
-	u.Set("search", query)
-	return u.Get("search").String()
+	if mode == HistoryPath {
+		u.Set("search", query)
+		return u.Get("search").String()
+	}
+	u.Set("hash", query)
+	return strings.TrimPrefix(u.Get("hash").String(), "#")
 }
 
 // claim has r, shown in e, follow the history when no open window's
@@ -67,14 +76,15 @@ func (h *tabHistory) claim(r *Router, e *engine) {
 		})
 		js.Global().Call("addEventListener", "popstate", h.popstate)
 	}
-	if loc := r.browserLocation(js.Global().Get("location")); loc != "" {
+	state := historyState()
+	if loc := r.firstLocation(js.Global().Get("location"), state); loc != "" {
 		h.popping = true
 		r.Replace(loc)
 		h.popping = false
 	}
 	// After a reload, the browser's entry has its number: the entries
 	// before and after it come back as the router's (popped).
-	if state := historyState(); state.Type() == js.TypeObject && state.Get(stateKey).Type() == js.TypeNumber {
+	if numbered(state) {
 		r.base = state.Get(stateKey).Int() - r.at
 	}
 	h.write("replaceState", r)
@@ -118,7 +128,7 @@ func (h *tabHistory) popped(state js.Value, loc string) {
 	if loc == "" {
 		loc = "/"
 	}
-	if state.Type() != js.TypeObject || state.Get(stateKey).Type() != js.TypeNumber {
+	if !numbered(state) {
 		r.Push(loc)
 		h.write("replaceState", r)
 		return
@@ -149,11 +159,19 @@ func (h *tabHistory) popped(state js.Value, loc string) {
 // historyState returns history.state.
 func historyState() js.Value { return js.Global().Get("history").Get("state") }
 
+// numbered reports whether state, a history.state, holds an entry's number.
+func numbered(state js.Value) bool {
+	return state.Type() == js.TypeObject && state.Get(stateKey).Type() == js.TypeNumber
+}
+
+// browserBase returns BasePath as a URL's path starts with it, escaped and
+// without the slash at its end: "" for the root.
 func (r *Router) browserBase() string {
 	u := url.URL{Path: path.Clean("/" + r.BasePath)}
 	return strings.TrimSuffix(u.EscapedPath(), "/")
 }
 
+// browserURL returns the URL of the page shown, relative to the tab's.
 func (r *Router) browserURL() string {
 	if r.HistoryMode == HistoryPath {
 		return r.browserBase() + r.current().loc
@@ -161,6 +179,21 @@ func (r *Router) browserURL() string {
 	return "#" + r.current().loc
 }
 
+// firstLocation returns the location the router starts at as it takes over
+// the tab, at URL u with the history.state given: u's, but the router's own
+// first page where the app opens at its root, which names no page. An entry
+// the router made there, as before a reload, is its page "/".
+func (r *Router) firstLocation(u, state js.Value) string {
+	loc := r.browserLocation(u)
+	if r.HistoryMode == HistoryPath && loc == "/" && !numbered(state) {
+		return r.current().loc
+	}
+	return loc
+}
+
+// browserLocation returns the location in URL u, a Location or a URL: its
+// path under BasePath and its query with HistoryPath, else the one in its
+// fragment, "" without one: "#/notes/42" is "/notes/42".
 func (r *Router) browserLocation(u js.Value) string {
 	if r.HistoryMode == HistoryPath {
 		p := path.Clean(escapeParts(u.Get("pathname").String()))

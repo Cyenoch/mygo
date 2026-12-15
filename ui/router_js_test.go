@@ -48,6 +48,48 @@ func TestRouterBrowserQuery(t *testing.T) {
 	}
 }
 
+// A query the browser escapes is still the entry's as the browser goes back
+// to it in the fragment too.
+func TestRouterBrowserFragmentQuery(t *testing.T) {
+	r := NewRouter("/start")
+	r.Push("/search?name=O'Reilly&title=Go UI")
+	u := js.Global().Get("URL").New(r.browserURL(), "https://example.com")
+	r.Push("/more")
+	h := tabHistory{r: r}
+	h.popped(js.ValueOf(map[string]any{stateKey: 1}), r.browserLocation(u))
+	if r.Query("name") != "O'Reilly" || r.Query("title") != "Go UI" || !r.CanGoBack() || !r.CanGoForward() {
+		t.Fatalf("after browser back: %q, back %v, forward %v", r.Location(), r.CanGoBack(), r.CanGoForward())
+	}
+}
+
+// The app opened at its root shows the router's own first page, as without
+// a fragment, and "/" where the router went there itself.
+func TestRouterBrowserFirstLocation(t *testing.T) {
+	entry := js.ValueOf(map[string]any{stateKey: 3})
+	for _, tc := range []struct {
+		url   string
+		state js.Value
+		want  string
+	}{
+		{"/app/", js.Null(), "/notes"},
+		{"/app", js.Null(), "/notes"},
+		{"/app/", entry, "/"},
+		{"/app/?code=1", js.Null(), "/?code=1"},
+		{"/app/settings", js.Null(), "/settings"},
+	} {
+		r := NewRouter("/notes")
+		r.HistoryMode, r.BasePath = HistoryPath, "/app"
+		u := js.Global().Get("URL").New(tc.url, "https://example.com")
+		if got := r.firstLocation(u, tc.state); got != tc.want {
+			t.Errorf("at %s: got %q, want %q", tc.url, got, tc.want)
+		}
+	}
+	r := NewRouter("/notes")
+	if got := r.firstLocation(js.Global().Get("URL").New("https://example.com/app/"), js.Null()); got != "" {
+		t.Errorf("without a fragment: got %q", got)
+	}
+}
+
 func TestRouterBasePath(t *testing.T) {
 	for _, tc := range []struct{ base, path, want string }{
 		{"", "/notes/a%2Fb", "/notes/a%2Fb"},

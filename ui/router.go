@@ -271,8 +271,8 @@ func (r *Router) resolve(target string) (loc, p string, ok bool) {
 	loc = p
 	if u.RawQuery != "" {
 		query := "?" + u.RawQuery
-		if r.HistoryMode == HistoryPath && browserHistory != nil {
-			query = browserHistory.search(query)
+		if browserHistory != nil {
+			query = browserHistory.query(r.HistoryMode, query)
 		}
 		loc += query
 	}
@@ -392,7 +392,7 @@ func (r *Router) Go(n int) {
 // browserHistory is the browser tab's history, which the first router of
 // a page in a browser follows (router_js.go), nil elsewhere.
 var browserHistory interface {
-	search(query string) string
+	query(mode HistoryMode, query string) string
 	claim(r *Router, e *engine)
 	pushed(r *Router)
 	replaced(r *Router)

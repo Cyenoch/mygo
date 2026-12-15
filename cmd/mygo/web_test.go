@@ -153,6 +153,13 @@ func TestWebDevRoutes(t *testing.T) {
 			t.Errorf("%s returned %d", path, w.Code)
 		}
 	}
+	// What a tab opens is a route, whatever its name.
+	r := httptest.NewRequest("GET", "/app/files/readme.md", nil)
+	r.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+	w := httptest.NewRecorder()
+	if d.ServeHTTP(w, r); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `fetch("/app/app.wasm")`) {
+		t.Errorf("opening /app/files/readme.md returned %d, not the app", w.Code)
+	}
 	d.c.WebBasePath = ""
 	if w := get("/notes/42"); w.Code != http.StatusNotFound {
 		t.Errorf("without webBasePath, /notes/42 returned %d", w.Code)

@@ -147,7 +147,8 @@ to `ui.HistoryMemory` before `View` to leave the tab to another router.
 To use the path and query, set `HistoryMode` to `ui.HistoryPath` before
 `View`. For example, with the app under `/app/`, a link to
 `/app/auth/callback?code=abc&state=xyz` opens `/auth/callback` and
-`router.Query("code")` returns `"abc"`.
+`router.Query("code")` returns `"abc"`. Opening `/app/` itself shows the
+page given to `NewRouter`.
 
 ```go
 router := ui.NewRouter("/")
@@ -157,7 +158,7 @@ router.BasePath = "/app/"
 
 Set `webBasePath` in [the project configuration](../configuration.md)
 to the same directory. At the site root, use `"/"` and omit `BasePath`.
-`mygo dev -web` serves the app for paths without a file extension there.
+`mygo dev -web` serves the app at every route there.
 When deploying `mygo build -platform web`, serve the files from that
 directory and rewrite requests for app routes to its `index.html`.
 

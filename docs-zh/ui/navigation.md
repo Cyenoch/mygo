@@ -97,7 +97,7 @@ func (app *notesApp) sidebar() {
 
 在浏览器中，窗口挂载的第一个路由器会跟随标签页的历史记录。后退、前进和重新加载都会打开 URL 指向的页面。默认使用 URL 片段（`ui.HistoryHash`，如 `#/notes/42`）。在 `View` 前把 `HistoryMode` 设为 `ui.HistoryMemory`，就可以把标签页的历史记录留给其他路由器。
 
-要使用路径和查询参数，在 `View` 前把 `HistoryMode` 设为 `ui.HistoryPath`。例如，应用部署在 `/app/` 下时，访问 `/app/auth/callback?code=abc&state=xyz` 会打开 `/auth/callback`，`router.Query("code")` 返回 `"abc"`。
+要使用路径和查询参数，在 `View` 前把 `HistoryMode` 设为 `ui.HistoryPath`。例如，应用部署在 `/app/` 下时，访问 `/app/auth/callback?code=abc&state=xyz` 会打开 `/auth/callback`，`router.Query("code")` 返回 `"abc"`。打开 `/app/` 本身则显示传给 `NewRouter` 的页面。
 
 ```go
 router := ui.NewRouter("/")
@@ -105,7 +105,7 @@ router.HistoryMode = ui.HistoryPath
 router.BasePath = "/app/"
 ```
 
-把[项目配置](../configuration.md)中的 `webBasePath` 设为同一目录。若部署在站点根目录，将其设为 `"/"`，省略 `BasePath`。`mygo dev -web` 会为该目录下没有扩展名的路径返回应用页面。部署 `mygo build -platform web` 的产物时，在该目录下提供静态文件，并把应用路由的请求重写到该目录的 `index.html`。
+把[项目配置](../configuration.md)中的 `webBasePath` 设为同一目录。若部署在站点根目录，将其设为 `"/"`，省略 `BasePath`。`mygo dev -web` 会为该目录下的所有路由返回应用页面。部署 `mygo build -platform web` 的产物时，在该目录下提供静态文件，并把应用路由的请求重写到该目录的 `index.html`。
 
 ## 布局
 
