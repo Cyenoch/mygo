@@ -165,7 +165,7 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	if pg := v.pages[id]; pg != nil {
 		loc = pg.loc.Peek()
 	}
-	under := v.show(id, prev)
+	under := v.show(id, prev, false)
 	shown := v.pages[v.shown]
 	p := &pagePeek{v: v, entry: prev, under: under, shown: shown, loc: loc}
 	// The page shown in front, over the one before.
@@ -198,7 +198,7 @@ func (v *routeView) peekStart(prev *routeEntry) {
 		if old := inner.pages[inner.shown]; old != nil && old.id != target {
 			old.frame.Hidden(true)
 		}
-		pg := inner.show(target, prev)
+		pg := inner.show(target, prev, false)
 		// Shown already, it stays as the gesture goes back, whichever
 		// of the views follows the router first.
 		p.inner = append(p.inner, innerPeek{pg, loc, inner.shown})

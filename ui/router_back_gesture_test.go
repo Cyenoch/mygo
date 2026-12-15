@@ -363,6 +363,9 @@ func TestRouterRandomNavigation(t *testing.T) {
 					t.Fatalf("seed %d, step %d: %d pages besides the one shown, limit %d", seed, step, len(v.pages)-1, limit)
 				}
 				for _, pg := range v.pages {
+					if pg.active.Peek() != (pg.current() && (v.parent == nil || v.parent.page.current())) {
+						t.Fatalf("seed %d, step %d: at %s, %s is active: %v", seed, step, r.Location(), pg.loc.Peek(), pg.active.Peek())
+					}
 					if pg.noKeepAlive && !pg.current() {
 						t.Fatalf("seed %d, step %d: %s stays", seed, step, pg.loc.Peek())
 					}
