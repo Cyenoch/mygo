@@ -512,9 +512,10 @@ func (r *Router) Go(n int) {
 		kind = NavigateForward
 	}
 	if !r.allow(r.entries[at].loc, kind) {
-		// A gesture that asked to go back slides its page back.
+		// A gesture that asked to go back slides its page back, unless
+		// BeforeNavigate went to the page it shows: it goes on from there.
 		for _, v := range r.views {
-			if v.giveUp != nil {
+			if v.giveUp != nil && v.peek.entry != r.entries[r.at] {
 				v.giveUp()
 			}
 		}

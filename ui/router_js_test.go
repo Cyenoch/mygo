@@ -4,6 +4,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"syscall/js"
@@ -475,6 +476,48 @@ func TestRouterJSBeforeNavigate(t *testing.T) {
 	expect("redirected forward", "/next")
 	if fb.at != len(fb.entries)-1 {
 		t.Fatalf("the browser still has entries after the one pushed: %v", fb.entries)
+	}
+}
+
+// The browser goes before BeforeNavigate is asked, and comes back: the
+// router's pages stay as they were, one that opted out of being kept too.
+func TestRouterJSBeforeNavigateKeepsPages(t *testing.T) {
+	for _, limit := range []int{-1, 0, 1} {
+		fb, r, h := routerInBrowser(t, "/a")
+		k := &keepRouter{r, map[string]int{}, map[string]int{}}
+		k.Transition, k.MaxKeepAlive = PageNone, limit
+		tt := NewTester(k.view, 400, 300)
+		for _, loc := range []string{"/s/drop", "/drop", "/c"} {
+			k.Push(loc)
+			tt.Frame()
+		}
+		fb.visit(h, -1)
+		tt.Frame()
+		mounted, made := maps.Clone(k.mounted), maps.Clone(k.made)
+		k.BeforeNavigate = func(NavigationEvent) bool { return false }
+		for what, go_ := range map[string]func(){
+			"back":  func() { fb.goTo(h, -1) },
+			"jump":  func() { fb.goTo(h, -2) },
+			"on":    func() { fb.goTo(h, 1) },
+			"typed": func() { fb.typed(h, "/typed") },
+		} {
+			tt.e.handle(go_)
+			fb.settle(h)
+			tt.Frame()
+			inStep(t, fb, r, h)
+			if k.Location() != "/drop" || !maps.Equal(k.mounted, mounted) || !maps.Equal(k.made, made) {
+				t.Errorf("limit %d, %s refused: at %s, mounted %v, made %v; want %v, %v", limit, what, k.Location(), k.mounted, k.made, mounted, made)
+			}
+		}
+		k.BeforeNavigate = func(NavigationEvent) bool { k.Replace("/login"); return false }
+		tt.e.handle(func() { fb.goTo(h, -1) })
+		fb.settle(h)
+		tt.Frame()
+		inStep(t, fb, r, h)
+		if k.Location() != "/login" || k.made["/login"] != 1 || k.mounted["/drop"] != 0 || k.made["/s/drop"] != 1 {
+			t.Errorf("limit %d, redirected: at %s, mounted %v, made %v", limit, k.Location(), k.mounted, k.made)
+		}
+		tt.Close()
 	}
 }
 
